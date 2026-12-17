@@ -15,6 +15,7 @@ import {liftOneToOne, subscriberContext} from "@/publisher/operators/lift.js";
 import {detachFlux} from "@/publisher/operators/detach.js";
 import {CONTINUE_ON_ERROR} from "@/publisher/operators/fusion.js";
 import {limitRateFlux} from "@/publisher/operators/limit-rate.js";
+import {applyBackpressure, bufferPolicy, type BufferOverflowStrategy} from "@/publisher/operators/backpressure.js";
 import type {PublisherInput} from "@/publisher/types.js";
 import {toMillis} from "@/schedulers/duration.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
@@ -106,16 +107,22 @@ declare module "@/publisher/flux.js" {
         /** Keeps a human-readable sequence name. Browser implementation returns this source unchanged. */
         name(name: string): Flux<T>;
 
-        /** Buffers on backpressure. Browser async iteration already buffers by pull demand. */
-        onBackpressureBuffer(...args: unknown[]): Flux<T>;
+        /** Buffers excess values, delaying overflow errors until the backlog is consumed. */
+        onBackpressureBuffer(maxSize?: number, strategy?: BufferOverflowStrategy): Flux<T>;
 
-        /** Drops on backpressure. Browser async iteration keeps pull demand and returns this source unchanged. */
+        /** Reports each overflow to the callback with the discarded value. */
+        onBackpressureBuffer(maxSize: number, onOverflow: (value: T) => void, strategy?: BufferOverflowStrategy): Flux<T>;
+
+        /** Evicts older values on overflow or expiry and reports each eviction. */
+        onBackpressureBuffer(ttl: DurationInput, maxSize: number, onEviction: (value: T) => void, scheduler?: Scheduler): Flux<T>;
+
+        /** Drops each item received without downstream demand and optionally reports it. */
         onBackpressureDrop(callback?: (value: T) => void): Flux<T>;
 
-        /** Fails on backpressure. Browser async iteration keeps pull demand and returns this source unchanged. */
+        /** Fails on the first item received without downstream demand. */
         onBackpressureError(): Flux<T>;
 
-        /** Keeps only the latest value on backpressure. Browser async iteration returns this source unchanged. */
+        /** Retains only the last item received without downstream demand. */
         onBackpressureLatest(): Flux<T>;
 
         /** Completes instead of failing when the optional predicate accepts the error. */
@@ -551,23 +558,23 @@ Flux.prototype.name = function name<T>(this: Flux<T>, _name: string): Flux<T> {
     return this;
 };
 
-Flux.prototype.onBackpressureBuffer = function onBackpressureBuffer<T>(this: Flux<T>, ..._args: unknown[]): Flux<T> {
-    return this;
+Flux.prototype.onBackpressureBuffer = function onBackpressureBuffer<T>(this: Flux<T>, ...args: unknown[]): Flux<T> {
+    return applyBackpressure(this, bufferPolicy<T>(args));
 };
 
 Flux.prototype.onBackpressureDrop = function onBackpressureDrop<T>(
     this: Flux<T>,
-    _callback?: (value: T) => void
+    callback?: (value: T) => void
 ): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 0, strategy: "DROP_LATEST", callback, delayError: false});
 };
 
 Flux.prototype.onBackpressureError = function onBackpressureError<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 0, strategy: "ERROR", delayError: false});
 };
 
 Flux.prototype.onBackpressureLatest = function onBackpressureLatest<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 1, strategy: "DROP_OLDEST", delayError: false});
 };
 
 Flux.prototype.onErrorComplete = function onErrorComplete<T>(
