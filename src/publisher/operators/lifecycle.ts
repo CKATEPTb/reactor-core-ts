@@ -14,6 +14,7 @@ import {scheduleDelay} from "@/publisher/helpers.js";
 import {liftOneToOne, subscriberContext} from "@/publisher/operators/lift.js";
 import {detachFlux} from "@/publisher/operators/detach.js";
 import {CONTINUE_ON_ERROR} from "@/publisher/operators/fusion.js";
+import {limitRateFlux} from "@/publisher/operators/limit-rate.js";
 import type {PublisherInput} from "@/publisher/types.js";
 import {toMillis} from "@/schedulers/duration.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
@@ -90,7 +91,7 @@ declare module "@/publisher/flux.js" {
         /** Invokes a callback before successful or failed termination. */
         doOnTerminate(callback: () => void): Flux<T>;
 
-        /** Keeps request batching metadata. Browser async iteration returns this source unchanged. */
+        /** Prefetches highTide values and replenishes after lowTide deliveries, defaulting to 75%. */
         limitRate(highTide: number, lowTide?: number): Flux<T>;
 
         /** Limits the total number of requested values. */
@@ -530,8 +531,8 @@ Flux.prototype.doOnTerminate = function doOnTerminate<T>(this: Flux<T>, callback
     );
 };
 
-Flux.prototype.limitRate = function limitRate<T>(this: Flux<T>, _highTide: number, _lowTide?: number): Flux<T> {
-    return this;
+Flux.prototype.limitRate = function limitRate<T>(this: Flux<T>, highTide: number, lowTide?: number): Flux<T> {
+    return limitRateFlux(this, highTide, lowTide);
 };
 
 Flux.prototype.limitRequest = function limitRequest<T>(this: Flux<T>, n: number): Flux<T> {
