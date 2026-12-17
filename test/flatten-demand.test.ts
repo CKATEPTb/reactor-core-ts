@@ -245,6 +245,127 @@ class Box {
     constructor(readonly id: number) {}
 }
 
+describe("switchMap", () => {
+    it("observes promise failures immediately without demand, but ignores a replaced promise", async () => {
+        const outer = manual<number>();
+        const latest = read(outer.flux.switchMap(id => id === 1 ? Promise.reject("stale") : Promise.resolve(id)));
+        outer.next(1);
+        outer.next(2);
+        outer.complete();
+        await Promise.resolve();
+        expect(latest.values).toEqual([]);
+        expect(latest.failures).toEqual([]);
+        latest.subscription.request(1);
+        expect(latest.values).toEqual([2]);
+        expect(latest.complete).toHaveBeenCalledTimes(1);
+        const failed = read(Flux.just(1).switchMap(() => Promise.reject("failed")));
+        await Promise.resolve();
+        expect(failed.failures).toEqual(["failed"]);
+    });
+
+    it("cancels the obsolete inner and transfers only unused demand to the replacement", () => {
+        const outer = manual<number>(), first = manual<number>(), last = manual<number>();
+        const result = read(outer.flux.switchMap(n => n === 1 ? first.flux : last.flux));
+        expect(outer.requests).toEqual([Infinity]);
+        outer.next(1);
+        expect(first.requests).toEqual([]);
+        result.subscription.request(3);
+        expect(first.requests).toEqual([3]);
+        first.next(10);
+        outer.next(2);
+        expect(first.cancel).toHaveBeenCalledTimes(1);
+        expect(last.requests).toEqual([2]);
+        first.next(11);
+        first.error(new Error("obsolete"));
+        first.complete();
+        outer.complete();
+        expect(result.complete).not.toHaveBeenCalled();
+        last.next(20);
+        last.next(21);
+        last.complete();
+        expect(result.values).toEqual([10, 20, 21]);
+        expect(result.complete).toHaveBeenCalledTimes(1);
+        expect(result.failures).toEqual([]);
+    });
+
+    it("does not wait for never-ending, cancelled inners when the last one terminates", async () => {
+        const cancel = vi.fn();
+        const result = await Flux.range(1, 2000)
+            .switchMap(id => id === 2000 ? Mono.just(id) : Flux.never<number>().doOnCancel(cancel))
+            .toArray();
+        expect(result).toEqual([2000]);
+        expect(cancel).toHaveBeenCalledTimes(1999);
+    });
+
+    it("cancels an obsolete, delayed onSubscribe even if the latest source has finished", async () => {
+        const stale = vi.fn();
+        let subscribe!: (sub: Subscription) => void;
+        const late = Flux.from<number>({subscribe(s) { subscribe = sub => s.onSubscribe(sub); }});
+        const result = Flux.just(1, 2).switchMap(id => id === 1 ? late : Mono.just(id)).toArray();
+        subscribe({request() {throw new Error("unexpected request");}, cancel: stale});
+        expect(await result).toEqual([2]);
+        expect(stale).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails the outer when the current inner fails, ignoring further signals", () => {
+        const outer = manual<number>(), current = manual<number>();
+        const result = read(outer.flux.switchMap(() => current.flux));
+        outer.next(1);
+        current.error("failed");
+        current.error("late");
+        outer.error("late");
+        outer.complete();
+        expect(outer.cancel).toHaveBeenCalledTimes(1);
+        expect(result.failures).toEqual(["failed"]);
+        expect(result.complete).not.toHaveBeenCalled();
+    });
+
+    it("handles cancellation from onNext and suppresses further emissions", () => {
+        const outer = manual<number>(), current = manual<number>();
+        let subscription!: Subscription;
+        const values: number[] = [];
+        outer.flux.switchMap(() => current.flux).subscribe({
+            onSubscribe: sub => {subscription = sub; sub.request(Infinity);},
+            onNext: value => {values.push(value); subscription.cancel();},
+            onError: error => {throw error;},
+            onComplete: () => { throw new Error("unexpected completion"); }
+        });
+        outer.next(1);
+        current.next(1);
+        current.next(2);
+        current.complete();
+        expect(values).toEqual([1]);
+        expect(outer.cancel).toHaveBeenCalledTimes(1);
+        expect(current.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it("serializes reentrant switches and preserves the subscriber context", () => {
+        const outer = manual<number>();
+        const events: string[] = [];
+        outer.flux
+            .switchMap(value => Flux.deferContextual(context => Flux.just(value + context.get<number>("base"))))
+            .contextWrite(context => context.put("base", 10))
+            .subscribe(value => {
+                events.push("start " + value);
+                if (value === 11) outer.next(2);
+                events.push("end " + value);
+            });
+        outer.next(1);
+        outer.complete();
+        expect(events).toEqual(["start 11", "end 11", "start 12", "end 12"]);
+    });
+
+    it("stops a broken inner instead of buffering unsolicited results", () => {
+        const outer = manual<number>(), inner = manual<number>();
+        const result = read(outer.flux.switchMap(() => inner.flux));
+        outer.next(1);
+        inner.next(99);
+        expect(result.failures[0]).toBeInstanceOf(RangeError);
+        expect(inner.cancel).toHaveBeenCalledTimes(1);
+        expect(outer.cancel).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe("flattening safety", () => {
     it("keeps only a bounded window of unresolved promise tasks, including buffered results", async () => {
         const jobs: ((value: number) => void)[] = [];

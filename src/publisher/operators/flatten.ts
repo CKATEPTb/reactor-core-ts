@@ -3,7 +3,7 @@
  * Flux, Mono and operator implementation modules.
  */
 import {flatten} from "@/publisher/operators/flat-map.js";
-import {AsyncQueue} from "@/internal/async-queue.js";
+import {switchLatest} from "@/publisher/operators/switch-map.js";
 import {Flux} from "@/publisher/flux.js";
 import type {PublisherInput} from "@/publisher/types.js";
 
@@ -57,49 +57,7 @@ Flux.prototype.switchMap = function switchMap<T, R>(
     this: Flux<T>,
     mapper: (value: T) => PublisherInput<R>
 ): Flux<R> {
-    const source = this;
-    return new Flux((signal, context) => {
-        const queue = new AsyncQueue<R>(signal);
-        let active = 0;
-        let outerDone = false;
-        let failed = false;
-        const completeIfDone = () => {
-            if (outerDone && active === 0 && !failed) {
-                queue.complete();
-            }
-        };
-        void (async () => {
-            try {
-                let version = 0;
-                for await (const value of source.iterate(signal, context)) {
-                    version += 1;
-                    const current = version;
-                    active += 1;
-                    void (async () => {
-                        try {
-                            for await (const inner of Flux.from(mapper(value)).iterate(signal, context)) {
-                                if (current === version) {
-                                    queue.push(inner);
-                                }
-                            }
-                        } catch (error) {
-                            failed = true;
-                            queue.error(error);
-                        } finally {
-                            active -= 1;
-                            completeIfDone();
-                        }
-                    })();
-                }
-                outerDone = true;
-                completeIfDone();
-            } catch (error) {
-                failed = true;
-                queue.error(error);
-            }
-        })();
-        return queue;
-    });
+    return switchLatest(this, mapper);
 };
 
 Flux.prototype.mergeWith = function mergeWith<T>(this: Flux<T>, ...others: readonly PublisherInput<T>[]): Flux<T> {
