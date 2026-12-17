@@ -2,25 +2,24 @@
  * @packageDocumentation
  * Flux, Mono and operator implementation modules.
  */
+import {Context} from "@/context/context.js";
+import {normalizeRequest} from "@/core/demand.js";
 import {deepEqual, snapshotDeep} from "@/internal/deep-value.js";
+import {ITERATION_DEMAND_HINT, iterationDemandHint} from "@/internal/iteration-demand.js";
 import {
     type AnyIterable,
     isAsyncIterable,
     toAsyncIterator
 } from "@/internal/iterable.js";
-import {
-    defaultIfEmptyIterable,
-    distinctIterable,
-    distinctUntilChangedIterable,
-    skipIterable,
-    skipWhileIterable,
-    takeUntilIterable,
-    takeWhileIterable
-} from "@/internal/iterable-transform.js";
+import {defaultIfEmptyIterable, takeUntilIterable, takeWhileIterable} from "@/internal/iterable-transform.js";
+import {fuseLocalFilter} from "@/publisher/operators/fusion.js";
 import {Flux} from "@/publisher/flux.js";
 import {identity} from "@/publisher/helpers.js";
-import {liftTake} from "@/publisher/operators/lift.js";
+import {liftFlux, liftTake, subscriberContext} from "@/publisher/operators/lift.js";
 import type {PublisherInput} from "@/publisher/types.js";
+import type {CoreSubscriber} from "@/subscription/core-subscriber.js";
+import type {Subscriber} from "@/subscription/subscriber.js";
+import type {Subscription} from "@/subscription/subscription.js";
 
 declare module "@/publisher/flux.js" {
     /** Selection and filtering operators added to Flux. */
@@ -147,46 +146,188 @@ Flux.prototype.skip = function skip<T>(this: Flux<T>, n: number): Flux<T> {
     if (n === 0) {
         return this;
     }
-    const source = this;
-    return new Flux((signal, context) => skipIterable(source.iterate(signal, context), n));
+    return fuseLocalFilter(this, () => {
+        let remaining = n;
+        return () => {
+            if (remaining === 0) return true;
+            remaining--;
+            return false;
+        };
+    });
 };
 
 Flux.prototype.skipWhile = function skipWhile<T>(this: Flux<T>, predicate: (value: T) => boolean): Flux<T> {
-    const source = this;
-    return new Flux((signal, context) => skipWhileIterable(source.iterate(signal, context), predicate));
+    return fuseLocalFilter(this, () => {
+        let open = false;
+        return value => open ||= !predicate(value);
+    });
 };
 
 Flux.prototype.distinct = function distinct<T, K = T>(
     this: Flux<T>,
     keySelector: (value: T) => K = identity as (value: T) => K
 ): Flux<T> {
-    const source = this;
-    return new Flux((signal, context) => distinctIterable(source.iterate(signal, context), keySelector));
+    return fuseLocalFilter(this, () => {
+        const seen = new Set<K>();
+        return value => {
+            const key = keySelector(value);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        };
+    });
 };
 
 Flux.prototype.distinctUntilChanged = function distinctUntilChanged<T, K = T>(
     this: Flux<T>,
     keySelector: (value: T) => K = identity as (value: T) => K
 ): Flux<T> {
-    const source = this;
-    return new Flux((signal, context) => distinctUntilChangedIterable(source.iterate(signal, context), keySelector));
+    return adjacentChanges(this, keySelector, Object.is, identity);
 };
 
 Flux.prototype.distinctUntilChangedDeep = function distinctUntilChangedDeep<T, K = T>(
     this: Flux<T>,
     keySelector: (value: T) => K = identity as (value: T) => K
 ): Flux<T> {
-    const source = this;
-    return new Flux((signal, context) => distinctUntilChangedIterable(source.iterate(signal, context), keySelector, {
-        equals: deepEqual,
-        snapshot: snapshotDeep
-    }));
+    return adjacentChanges(this, keySelector, deepEqual, snapshotDeep);
 };
+
+/** Snapshot only accepted keys, separately for each subscription. */
+function adjacentChanges<T, K>(
+    source: Flux<T>, select: (value: T) => K,
+    equals: (previous: unknown, key: K) => boolean, snapshot: (key: K) => unknown
+): Flux<T> {
+    return fuseLocalFilter(source, () => {
+        let previous: unknown;
+        let first = true;
+        return value => {
+            const key = select(value);
+            if (!first && equals(previous, key)) return false;
+            previous = snapshot(key);
+            first = false;
+            return true;
+        };
+    });
+}
 
 Flux.prototype.defaultIfEmpty = function defaultIfEmpty<T>(this: Flux<T>, defaultValue: T): Flux<T> {
     const source = this;
-    return new Flux((signal, context) => defaultIfEmptyIterable(source.iterate(signal, context), defaultValue));
+    return liftFlux(source,
+        (signal, context) => defaultIfEmptyIterable(source.iterate(signal, context), defaultValue),
+        actual => new DefaultIfEmptySubscriber(actual, defaultValue)
+    );
 };
+
+/** Forwards each request unchanged and gates the fallback on outstanding demand. */
+class DefaultIfEmptySubscriber<T> implements CoreSubscriber<T>, Subscription {
+    /** Undefined before the handshake, null while the fallback awaits credit. */
+    private upstream: Subscription | null | undefined;
+    /** Whether any value has already been delivered. */
+    private seen = false;
+    /** One request is enough for the fallback when the source has never emitted. */
+    private requested = false;
+
+    /** Stores the downstream and fallback until a source value or termination. */
+    public constructor(private actual: Subscriber<T> | undefined, private fallback: T | undefined) {}
+
+    /** Preserves contextual reads upstream. */
+    public currentContext(): Context {
+        return this.actual ? subscriberContext(this.actual) : Context.empty();
+    }
+
+    /** Propagates known terminal batches through the selection operator. */
+    public [ITERATION_DEMAND_HINT](): number | undefined {
+        return iterationDemandHint(this.actual);
+    }
+
+    /** Relays the first subscription and cancels duplicates. */
+    public onSubscribe(subscription: Subscription): void {
+        if (!this.actual || this.upstream !== undefined) {
+            subscription.cancel();
+            return;
+        }
+        this.upstream = subscription;
+        try {
+            this.actual.onSubscribe(this);
+        } catch (error) {
+            this.cancel();
+            throw error;
+        }
+    }
+
+    /** A real value excludes the fallback and releases it immediately. */
+    public onNext(value: T): void {
+        if (this.upstream) {
+            this.seen = true;
+            this.fallback = undefined;
+            this.actual?.onNext(value);
+        }
+    }
+
+    /** Delivers failure without replacing it with the fallback. */
+    public onError(error: unknown): void {
+        if (this.upstream === null) {
+            return;
+        }
+        this.fail(error);
+    }
+
+    /** Detaches a failed subscription, even if an empty source has already closed. */
+    private fail(error: unknown): void {
+        const actual = this.actual;
+        this.actual = this.upstream = this.fallback = undefined;
+        actual?.onError(error);
+    }
+
+    /** Emits a fallback only for an empty source and only when demand exists. */
+    public onComplete(): void {
+        this.upstream = null;
+        if (!this.seen) {
+            if (!this.requested || !this.actual) {
+                return;
+            }
+            this.seen = true;
+            const value = this.fallback as T;
+            this.fallback = undefined;
+            try {
+                this.actual.onNext(value);
+            } catch (error) {
+                this.fail(error);
+                return;
+            }
+        }
+        const actual = this.actual;
+        this.actual = undefined;
+        actual?.onComplete();
+    }
+
+    /** Preserves the whole downstream batch across the operator. */
+    public request(n: number): void {
+        if (!this.actual) {
+            return;
+        }
+        if (this.upstream) {
+            this.requested = true;
+            this.upstream.request(n);
+        } else if (!this.seen) {
+            try {
+                normalizeRequest(n);
+            } catch (error) {
+                this.fail(error);
+                return;
+            }
+            this.requested = true;
+            this.onComplete();
+        }
+    }
+
+    /** Cancels an active upstream or clears the waiting fallback. */
+    public cancel(): void {
+        const upstream = this.upstream;
+        this.actual = this.upstream = this.fallback = undefined;
+        upstream?.cancel();
+    }
+}
 
 Flux.prototype.switchIfEmpty = function switchIfEmpty<T>(this: Flux<T>, alternate: PublisherInput<T>): Flux<T> {
     const source = this;
