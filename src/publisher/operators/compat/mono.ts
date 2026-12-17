@@ -2,6 +2,8 @@
  * @packageDocumentation
  * Flux, Mono and operator implementation modules.
  */
+import {NoSuchElementError} from "@/errors/classes.js";
+import {fuseMono} from "@/publisher/operators/fusion.js";
 import {Flux} from "@/publisher/flux.js";
 import {Mono} from "@/publisher/mono.js";
 import type {PublisherInput, SynchronousSink} from "@/publisher/types.js";
@@ -80,7 +82,7 @@ declare module "@/publisher/mono.js" {
         /** Re-subscribes when this Mono fails, up to the configured retry count. */
         retry(maxRetries?: number): Mono<T>;
 
-        /** Returns this Mono while preserving single-value semantics. */
+        /** Requires a value, failing with NoSuchElementError on empty completion. */
         single(): Mono<T>;
 
         /** Schedules subscription work on the provided scheduler. */
@@ -146,29 +148,44 @@ Mono.prototype.doOnError = function doOnError<T>(this: Mono<T>, callback: (error
 };
 
 Mono.prototype.doOnNext = function doOnNext<T>(this: Mono<T>, callback: (value: T) => void): Mono<T> {
-    return new Mono((signal, context) => Flux.prototype.doOnNext.call(this, callback).iterate(signal, context));
+    return fuseMono(this, "peek", callback);
 };
 
-Mono.prototype.doOnSuccess = function doOnSuccess<T>(this: Mono<T>, callback: (value: T | undefined) => void): Mono<T> {
-    const source = this;
+/** A Mono value already implies success, so the callback must run before the first yield. */
+function observeTermination<T>(
+    source: Mono<T>,
+    success: (value: T | undefined) => void,
+    failure?: () => void
+): Mono<T> {
     return new Mono(async function* (signal, context) {
-        let seen = false;
-        let value: T | undefined;
-        for await (const next of source.iterate(signal, context)) {
-            seen = true;
-            value = next;
-            yield next;
+        let signalled = false;
+        try {
+            for await (const value of source.iterate(signal, context)) {
+                if (!signal.aborted) {
+                    signalled = true;
+                    success(value);
+                    yield value;
+                }
+                return;
+            }
+        } catch (error) {
+            if (!signalled && !signal.aborted) {
+                failure?.();
+            }
+            throw error;
         }
-        callback(seen ? value : undefined);
+        if (!signal.aborted) {
+            success(undefined);
+        }
     });
+}
+
+Mono.prototype.doOnSuccess = function doOnSuccess<T>(this: Mono<T>, callback: (value: T | undefined) => void): Mono<T> {
+    return observeTermination(this, callback);
 };
 
 Mono.prototype.doOnTerminate = function doOnTerminate<T>(this: Mono<T>, callback: () => void): Mono<T> {
-    return new Mono((signal, context) => Flux.prototype.doFinally.call(this, event => {
-        if (event !== "cancel") {
-            callback();
-        }
-    }).iterate(signal, context));
+    return observeTermination(this, () => callback(), callback);
 };
 
 Mono.prototype.elapsed = function elapsed<T>(
@@ -233,7 +250,7 @@ Mono.prototype.retry = function retry<T>(this: Mono<T>, maxRetries?: number): Mo
 };
 
 Mono.prototype.single = function single<T>(this: Mono<T>): Mono<T> {
-    return this;
+    return this.switchIfEmpty(Mono.error(() => new NoSuchElementError()));
 };
 
 Mono.prototype.subscribeOn = function subscribeOn<T>(this: Mono<T>, scheduler: Scheduler): Mono<T> {
