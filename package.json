@@ -106,6 +106,8 @@
     "access": "public"
   },
   "scripts": {
+    "benchmark": "node --expose-gc scripts/benchmark-pipelines.mjs",
+    "benchmark:browser": "node scripts/benchmark-browser.mjs",
     "build": "node scripts/clean-dist.mjs && vite build && tsc -p tsconfig.build.json --emitDeclarationOnly && node scripts/rewrite-dist-aliases.mjs && node scripts/check-browser-package.mjs",
     "test": "tsc -p tsconfig.json && npm run build && vitest run && node scripts/java-oracle-matrix.mjs && node scripts/check-api-parity.mjs --fail && npm pack --dry-run --json",
     "generate-fixtures": "npm run build && node scripts/java-oracle-matrix.mjs --refresh"
