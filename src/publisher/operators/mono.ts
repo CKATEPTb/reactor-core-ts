@@ -2,6 +2,7 @@
  * @packageDocumentation
  * Flux, Mono and operator implementation modules.
  */
+import {fuseMono} from "@/publisher/operators/fusion.js";
 import {Flux} from "@/publisher/flux.js";
 import {Mono} from "@/publisher/mono.js";
 import type {Mapper, PublisherInput} from "@/publisher/types.js";
@@ -39,7 +40,7 @@ declare module "@/publisher/mono.js" {
 }
 
 Mono.prototype.map = function map<T, R>(this: Mono<T>, mapper: Mapper<T, R>): Mono<R> {
-    return new Mono((signal, context) => (Flux.prototype.map.call(this, mapper) as Flux<R>).iterate(signal, context));
+    return fuseMono(this, "map", mapper);
 };
 
 Mono.prototype.flatMap = function flatMap<T, R>(
@@ -57,7 +58,7 @@ Mono.prototype.flatMapMany = function flatMapMany<T, R>(
 };
 
 Mono.prototype.filter = function filter<T>(this: Mono<T>, predicate: (value: T) => boolean): Mono<T> {
-    return new Mono((signal, context) => Flux.prototype.filter.call(this, predicate).iterate(signal, context));
+    return fuseMono(this, "filter", predicate);
 };
 
 Mono.prototype.defaultIfEmpty = function defaultIfEmpty<T>(this: Mono<T>, defaultValue: T): Mono<T> {

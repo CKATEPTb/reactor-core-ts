@@ -6,6 +6,7 @@ import {UNBOUNDED_DEMAND} from "@/core/demand.js";
 import {NoSuchElementError} from "@/errors/classes.js";
 import {consumePublisher} from "@/internal/publisher-terminal.js";
 import {Flux} from "@/publisher/flux.js";
+import {fuseFlux} from "@/publisher/operators/fusion.js";
 import {identity} from "@/publisher/helpers.js";
 import {Mono} from "@/publisher/mono.js";
 import {liftOneToOne} from "@/publisher/operators/lift.js";
@@ -250,12 +251,7 @@ Flux.prototype.mapNotNull = function mapNotNull<T, R>(
     this: Flux<T>,
     mapper: (value: T) => R | null | undefined
 ): Flux<R> {
-    return this.handle((value, sink) => {
-        const mapped = mapper(value);
-        if (mapped !== null && mapped !== undefined) {
-            sink.next(mapped);
-        }
-    });
+    return fuseFlux(this, "mapNotNull", mapper);
 };
 
 Flux.prototype.ofType = function ofType<T, R>(this: Flux<T>, type: ClassLike<R>): Flux<R> {
@@ -305,15 +301,12 @@ Flux.prototype.skipLast = function skipLast<T>(this: Flux<T>, n: number): Flux<T
         const queue: T[] = [];
         let head = 0;
         for await (const value of source.iterate(signal, context)) {
-            queue.push(value);
-            if (queue.length - head > n) {
+            if (queue.length < n) {
+                queue.push(value);
+            } else {
                 const next = queue[head] as T;
-                head += 1;
-                if (head > 1024 && head * 2 > queue.length) {
-                    queue.copyWithin(0, head);
-                    queue.length -= head;
-                    head = 0;
-                }
+                queue[head] = value;
+                head = (head + 1) % n;
                 yield next;
             }
         }
@@ -333,9 +326,6 @@ Flux.prototype.takeLast = function takeLast<T>(this: Flux<T>, n: number): Flux<T
     if (!Number.isInteger(n) || n < 0) {
         throw new RangeError("takeLast expects a non-negative integer");
     }
-    if (n === 0) {
-        return Flux.empty<T>();
-    }
     const source = this;
     return new Flux(async function* (signal, context) {
         const values: T[] = [];
@@ -343,6 +333,9 @@ Flux.prototype.takeLast = function takeLast<T>(this: Flux<T>, n: number): Flux<T
         await consumePublisher<T, void>(source, signal, context, UNBOUNDED_DEMAND, {
             /** Stores one value in the bounded trailing ring. */
             onNext(value) {
+                if (n === 0) {
+                    return false;
+                }
                 if (values.length < n) {
                     values.push(value);
                 } else {
