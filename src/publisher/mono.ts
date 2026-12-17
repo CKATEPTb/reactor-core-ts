@@ -13,6 +13,7 @@ import {drainPublisher} from "@/internal/publisher-terminal.js";
 import {Flux} from "@/publisher/flux.js";
 import {addCancelCallback, type CancelCallbacks, runCancelCallbacks, scheduleDelay, sourceFailure, subscribeFailure} from "@/publisher/helpers.js";
 import type {Subscriber} from "@/subscription/subscriber.js";
+import {SCALAR_VALUE, type ScalarSource, ScalarSubscription} from "@/subscription/scalar-subscription.js";
 import type {MonoSinkCallback, PublisherInput, SourceFactory} from "@/publisher/types.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
@@ -58,10 +59,7 @@ export class Mono<T> extends Flux<T> {
 
     /** Creates a Mono that emits exactly one non-nullish value. */
     public static override just<T>(value: T): Mono<T> {
-        throwIfNullish(value, "value");
-        return new Mono(function* () {
-            yield value;
-        });
+        return new ScalarMono<T>(throwIfNullish(value, "value"));
     }
 
     /** Creates a Mono that completes without a value. */
@@ -448,6 +446,23 @@ export class Mono<T> extends Flux<T> {
     }
 }
 
+/** Mono with a trusted value or a known empty result. */
+class ScalarMono<T> extends Mono<T> implements ScalarSource<T> {
+    /** Trusted result for direct subscription and inner scalar shortcuts. */
+    public readonly [SCALAR_VALUE]: T | undefined;
+
+    /** Keeps the standard Mono pull path and its abort checks for iterators. */
+    public constructor(value: T | undefined) {
+        super(() => value === undefined ? EMPTY_ITERABLE : [value]);
+        this[SCALAR_VALUE] = value;
+    }
+
+    /** Delivers at most one value without allocating either generator. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        ScalarSubscription.subscribe(subscriber, this[SCALAR_VALUE]);
+    }
+}
+
 /** Error-only Mono whose terminal signal does not depend on downstream demand. */
 class FailedMono<T> extends Mono<T> {
     /** Defers the error for explicit async iteration. */
@@ -462,7 +477,7 @@ class FailedMono<T> extends Mono<T> {
 }
 
 /** Shared stateless empty Mono instance. */
-const EMPTY_MONO = new Mono<never>(() => EMPTY_ITERABLE);
+const EMPTY_MONO = new ScalarMono<never>(undefined);
 
 /** Shared stateless never Mono instance. */
 const NEVER_MONO = new Mono<never>(signal => neverIterable(signal));
