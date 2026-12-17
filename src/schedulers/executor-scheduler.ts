@@ -2,7 +2,6 @@
  * @packageDocumentation
  * Browser scheduler implementations and contracts.
  */
-import {BooleanDisposable} from "@/core/boolean-disposable.js";
 import type {Disposable} from "@/core/types.js";
 import {BaseScheduler} from "@/schedulers/base-scheduler.js";
 import type {DurationInput, Executor} from "@/schedulers/types.js";
@@ -26,19 +25,22 @@ export class ExecutorScheduler extends BaseScheduler {
             return disposedDisposable;
         }
         const delayMs = toMillis(delay);
-        if (delayMs > 0) {
-            return this.scheduleTimeout(() => {
-                this.schedule(task);
-            }, delayMs);
-        }
-        let cancelled = false;
-        this.executor(() => {
-            if (!cancelled && !this.isDisposed()) {
-                task();
+        const pending = this.track(task);
+        const submit = () => {
+            pending.setCancellation(undefined);
+            try {
+                this.executor(pending.run);
+            } catch (error) {
+                pending.dispose();
+                throw error;
             }
-        });
-        return new BooleanDisposable(() => {
-            cancelled = true;
-        });
+        };
+        if (delayMs > 0) {
+            const id = setTimeout(submit, delayMs);
+            pending.setCancellation(() => clearTimeout(id));
+        } else {
+            submit();
+        }
+        return pending;
     }
 }

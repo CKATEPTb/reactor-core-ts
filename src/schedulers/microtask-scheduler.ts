@@ -2,7 +2,6 @@
  * @packageDocumentation
  * Browser scheduler implementations and contracts.
  */
-import {BooleanDisposable} from "@/core/boolean-disposable.js";
 import type {Disposable} from "@/core/types.js";
 import {scheduleMicrotask} from "@/internal/microtask.js";
 import {toMillis} from "@/schedulers/duration.js";
@@ -26,14 +25,8 @@ export class MicrotaskScheduler extends BaseScheduler {
         if (delayMs > 0) {
             return this.scheduleTimeout(task, delayMs);
         }
-        let cancelled = false;
-        scheduleMicrotask(() => {
-            if (!cancelled && !this.isDisposed()) {
-                task();
-            }
-        });
-        return new BooleanDisposable(() => {
-            cancelled = true;
-        });
+        const pending = this.track(task);
+        scheduleMicrotask(pending.run);
+        return pending;
     }
 }

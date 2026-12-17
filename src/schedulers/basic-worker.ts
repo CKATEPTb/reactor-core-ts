@@ -6,6 +6,7 @@ import {CompositeDisposable} from "@/core/composite-disposable.js";
 import type {Disposable} from "@/core/types.js";
 import type {DurationInput, Scheduler, SchedulerWorker} from "@/schedulers/types.js";
 import {disposed} from "@/schedulers/disposed.js";
+import {ScheduledTask} from "@/schedulers/scheduled-task.js";
 
 /** Scheduler worker that tracks child tasks in a composite disposable. */
 export class BasicWorker implements SchedulerWorker {
@@ -23,38 +24,31 @@ export class BasicWorker implements SchedulerWorker {
 
     /** Schedules a task and tracks it for disposal. */
     public schedule(task: () => void, delay?: DurationInput): Disposable {
-        if (this.disposed) {
+        if (this.isDisposed()) {
             return disposed();
         }
-        let tracked: Disposable | undefined;
-        let finished = false;
-        const disposable = this.scheduler.schedule(() => {
-            if (tracked) {
-                this.tasks?.remove(tracked);
-            } else {
-                finished = true;
-            }
-            task();
-        }, delay);
-        tracked = disposable;
-        if (this.disposed) {
-            disposable.dispose();
-        } else if (!finished && !disposable.isDisposed()) {
-            (this.tasks ??= new CompositeDisposable()).add(disposable);
-        }
-        return disposable;
+        return this.track(this.scheduler.schedule(task, delay));
     }
 
     /** Schedules a periodic task and tracks it for disposal. */
     public schedulePeriodically(task: () => void, initialDelay?: DurationInput, period?: DurationInput): Disposable {
-        if (this.disposed) {
+        if (this.isDisposed()) {
             return disposed();
         }
-        const disposable = this.scheduler.schedulePeriodically(task, initialDelay, period);
-        if (this.disposed) {
+        return this.track(this.scheduler.schedulePeriodically(task, initialDelay, period));
+    }
+
+    /** Tracks active jobs, including cancellation during immediate execution. */
+    private track(disposable: Disposable): Disposable {
+        if (this.isDisposed()) {
             disposable.dispose();
         } else if (!disposable.isDisposed()) {
-            (this.tasks ??= new CompositeDisposable()).add(disposable);
+            const tasks = this.tasks ??= new CompositeDisposable();
+            if (disposable instanceof ScheduledTask) {
+                disposable.attachWorker(tasks);
+            } else {
+                tasks.add(disposable);
+            }
         }
         return disposable;
     }
@@ -71,6 +65,6 @@ export class BasicWorker implements SchedulerWorker {
 
     /** Returns true after this worker has been disposed. */
     public isDisposed(): boolean {
-        return this.disposed;
+        return this.disposed || this.scheduler.isDisposed();
     }
 }

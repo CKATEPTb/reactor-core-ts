@@ -2,7 +2,6 @@
  * @packageDocumentation
  * Browser scheduler implementations and contracts.
  */
-import {BooleanDisposable} from "@/core/boolean-disposable.js";
 import type {Disposable} from "@/core/types.js";
 import {toMillis} from "@/schedulers/duration.js";
 import {BaseScheduler} from "@/schedulers/base-scheduler.js";
@@ -25,11 +24,9 @@ export class AnimationFrameScheduler extends BaseScheduler {
         if (delayMs > 0 || typeof requestAnimationFrame !== "function") {
             return this.scheduleTimeout(task, delayMs);
         }
-        const id = requestAnimationFrame(() => {
-            if (!this.isDisposed()) {
-                task();
-            }
-        });
-        return new BooleanDisposable(() => cancelAnimationFrame(id));
+        const pending = this.track(task);
+        const id = requestAnimationFrame(pending.run);
+        pending.setCancellation(() => cancelAnimationFrame(id));
+        return pending;
     }
 }
