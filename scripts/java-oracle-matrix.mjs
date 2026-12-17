@@ -276,7 +276,59 @@ async function download(url, target, redirects = 0) {
 /** Runs equivalent scenarios against the built TypeScript package. */
 async function runTypeScriptOracle() {
   const { Flux, Mono, Schedulers, Sinks } = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+  let monoCalls = 0, shareCalls = 0;
+  const cached = Mono.defer(() => Mono.just(++monoCalls)).cache();
+  const shared = Flux.defer(() => Flux.just(++shareCalls, 99)).shareNext();
+  const replay = Flux.range(1, 5).replay(2);
+  const batches = [], latest = [];
+  const failedInputs = [], scheduledRequests = [];
+  const continued = await Flux.range(1, 4).map(n => n * 2)
+    .map(n => { if (n === 4) throw Error("mapper"); return n + 1; })
+    .onErrorContinue((_, value) => failedInputs.push(value)).toArray();
+  await Flux.range(1, 20).hide().doOnRequest(n => scheduledRequests.push(n)).publishOn(Schedulers.immediate(), 8).toArray();
+  await Flux.range(1, 20).hide().doOnRequest(n => batches.push(n)).limitRate(8).toArray();
+  let latestCredit;
+  Flux.range(1, 5).onBackpressureLatest().subscribe({
+    onSubscribe(s) { latestCredit = s; },
+    onNext(n) { latest.push(n); },
+    onError(e) { throw e; },
+    onComplete() { latest.push("complete"); }
+  });
+  latestCredit.request(1);
+  const order = [];
+  const fused = await Flux.range(1, 8).map(n => n * 2).filter(n => n % 3 !== 0)
+    .doOnNext(n => order.push(n)).mapNotNull(n => n === 4 ? null : n + 1).take(4).toArray();
+  const handled = await Flux.range(1, 8).handle((n, sink) => {
+    if (n % 2 !== 0) sink.next(n);
+    if (n === 5) sink.complete();
+  }).toArray();
+  const demand = [];
+  for (const source of [Flux.empty(), Mono.empty(), Flux.error(new Error("flux")), Mono.error(new Error("mono"))]) {
+    source.subscribe({
+      onSubscribe() { demand.push("subscribe"); },
+      onNext() { demand.push("next"); },
+      onComplete() { demand.push("complete"); },
+      onError(error) { demand.push(error.message); }
+    });
+  }
+  const distinctCredit = [];
+  const capped = await Flux.range(0, 10).hide().doOnRequest(n => distinctCredit.push(n))
+    .take(3).distinct().toArray();
+  const local = Flux.just(1, 1, 2, 2, 3, 5, 6, 6).skip(1).skipWhile(n => n < 2)
+    .distinctUntilChanged().map(n => n % 3).distinct();
   return {
+    "flux-take-distinct-request": [capped, distinctCredit],
+    "flux-stateful-repeat": [await local.toArray(), await local.toArray()],
+    "flux-fused-order": [fused, order],
+    "flux-fused-continue": [continued, failedInputs],
+    "flux-publish-on-requests": scheduledRequests,
+    "flux-replay-last-two": [await replay.toArray(), await replay.toArray()],
+    "flux-limit-rate-refill": batches,
+    "flux-latest-no-initial-credit": latest,
+    "flux-handle-complete": handled,
+    "mono-cache-repeat": [await cached.block(), await cached.block(), monoCalls],
+    "flux-share-next-repeat": [await shared.block(), await shared.block(), shareCalls],
+    "terminal-without-demand": demand,
     "flux-map-filter": await Flux.range(1, 5).filter(value => value % 2 === 1).map(value => value * 10).toArray(),
     "flux-concat-map": await Flux.just(1, 2).concatMap(value => Flux.just(value, value + 10)).toArray(),
     "flux-flat-map": await Flux.just(1, 2)
@@ -1206,6 +1258,60 @@ import reactor.core.Disposable;
 public class ReactorOracleMatrix {
   public static void main(String[] args) {
     LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+    List<Integer> order = new ArrayList<>();
+    List<Integer> fused = Flux.range(1, 8).map(n -> n * 2).filter(n -> n % 3 != 0)
+        .doOnNext(order::add).mapNotNull(n -> n == 4 ? null : n + 1).take(4).collectList().block();
+    List<Long> distinctCredit = new ArrayList<>();
+    List<Integer> capped = Flux.range(0, 10).hide().doOnRequest(distinctCredit::add)
+        .take(3).distinct().collectList().block();
+    out.put("flux-take-distinct-request", Arrays.asList(capped, distinctCredit));
+    Flux<Integer> local = Flux.just(1, 1, 2, 2, 3, 5, 6, 6).skip(1).skipWhile(n -> n < 2)
+        .distinctUntilChanged().map(n -> n % 3).distinct();
+    out.put("flux-stateful-repeat", Arrays.asList(local.collectList().block(), local.collectList().block()));
+    out.put("flux-fused-order", Arrays.asList(fused, order));
+    List<Object> failedInputs = new ArrayList<>();
+    List<Integer> continued = Flux.range(1, 4).map(n -> n * 2)
+        .map(n -> { if (n == 4) throw new IllegalStateException("mapper"); return n + 1; })
+        .onErrorContinue((e, value) -> failedInputs.add(value)).collectList().block();
+    out.put("flux-fused-continue", Arrays.asList(continued, failedInputs));
+    List<Long> scheduledRequests = new ArrayList<>();
+    Flux.range(1, 20).hide().doOnRequest(scheduledRequests::add).publishOn(Schedulers.immediate(), 8).collectList().block();
+    out.put("flux-publish-on-requests", scheduledRequests);
+    Flux<Integer> boundedReplay = Flux.range(1, 5).replay(2).autoConnect();
+    out.put("flux-replay-last-two", Arrays.asList(boundedReplay.collectList().block(), boundedReplay.collectList().block()));
+    List<Long> batches = new ArrayList<>();
+    Flux.range(1, 20).hide().doOnRequest(batches::add).limitRate(8).collectList().block();
+    out.put("flux-limit-rate-refill", batches);
+    List<Object> latestSignals = new ArrayList<>();
+    Subscription[] latestCredit = new Subscription[1];
+    Flux.range(1, 5).onBackpressureLatest().subscribe(new Subscriber<Integer>() {
+      public void onSubscribe(Subscription s) { latestCredit[0] = s; }
+      public void onNext(Integer value) { latestSignals.add(value); }
+      public void onError(Throwable error) { throw new RuntimeException(error); }
+      public void onComplete() { latestSignals.add("complete"); }
+    });
+    latestCredit[0].request(1);
+    out.put("flux-latest-no-initial-credit", latestSignals);
+    out.put("flux-handle-complete", Flux.range(1, 8).<Integer>handle((n, sink) -> {
+      if (n % 2 != 0) sink.next(n);
+      if (n == 5) sink.complete();
+    }).collectList().block());
+    AtomicInteger monoCalls = new AtomicInteger(), shareCalls = new AtomicInteger();
+    Mono<Integer> cached = Mono.defer(() -> Mono.just(monoCalls.incrementAndGet())).cache();
+    Mono<Integer> shared = Flux.defer(() -> Flux.just(shareCalls.incrementAndGet(), 99)).shareNext();
+    out.put("mono-cache-repeat", Arrays.asList(cached.block(), cached.block(), monoCalls.get()));
+    out.put("flux-share-next-repeat", Arrays.asList(shared.block(), shared.block(), shareCalls.get()));
+    List<String> demand = new ArrayList<>();
+    for (org.reactivestreams.Publisher<?> source : Arrays.asList(Flux.empty(), Mono.empty(),
+        Flux.error(new IllegalStateException("flux")), Mono.error(new IllegalStateException("mono")))) {
+      source.subscribe(new Subscriber<Object>() {
+        public void onSubscribe(Subscription s) { demand.add("subscribe"); }
+        public void onNext(Object value) { demand.add("next"); }
+        public void onComplete() { demand.add("complete"); }
+        public void onError(Throwable error) { demand.add(error.getMessage()); }
+      });
+    }
+    out.put("terminal-without-demand", demand);
     out.put("flux-map-filter", Flux.range(1, 5).filter(value -> value % 2 == 1).map(value -> value * 10).collectList().block());
     out.put("flux-concat-map", Flux.just(1, 2).concatMap(value -> Flux.just(value, value + 10)).collectList().block());
     out.put("flux-flat-map", Flux.just(1, 2).flatMap(value -> Mono.delay(Duration.ofMillis(value == 1 ? 20 : 0), Schedulers.boundedElastic()).map(tick -> value), 2).collectList().block());

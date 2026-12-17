@@ -1,4 +1,103 @@
 {
+  "flux-take-distinct-request": [
+    [
+      0,
+      1,
+      2
+    ],
+    [
+      3
+    ]
+  ],
+  "flux-stateful-repeat": [
+    [
+      2,
+      0
+    ],
+    [
+      2,
+      0
+    ]
+  ],
+  "flux-fused-order": [
+    [
+      3,
+      9,
+      11,
+      15
+    ],
+    [
+      2,
+      4,
+      8,
+      10,
+      14
+    ]
+  ],
+  "flux-fused-continue": [
+    [
+      3,
+      7,
+      9
+    ],
+    [
+      4
+    ]
+  ],
+  "flux-publish-on-requests": [
+    8,
+    6,
+    6,
+    6
+  ],
+  "flux-replay-last-two": [
+    [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    [
+      4,
+      5
+    ]
+  ],
+  "flux-limit-rate-refill": [
+    8,
+    6,
+    6,
+    6
+  ],
+  "flux-latest-no-initial-credit": [
+    5,
+    "complete"
+  ],
+  "flux-handle-complete": [
+    1,
+    3,
+    5
+  ],
+  "mono-cache-repeat": [
+    1,
+    1,
+    1
+  ],
+  "flux-share-next-repeat": [
+    1,
+    1,
+    1
+  ],
+  "terminal-without-demand": [
+    "subscribe",
+    "complete",
+    "subscribe",
+    "complete",
+    "subscribe",
+    "flux",
+    "subscribe",
+    "mono"
+  ],
   "flux-map-filter": [
     10,
     30,
