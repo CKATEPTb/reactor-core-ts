@@ -1,6 +1,6 @@
 {
   "name": "reactor-core-ts",
-  "version": "3.2.4",
+  "version": "3.3.0",
   "description": "Browser-first TypeScript implementation inspired by Project Reactor Core.",
   "license": "LGPL-3.0-only",
   "author": "CKATEPTb",
