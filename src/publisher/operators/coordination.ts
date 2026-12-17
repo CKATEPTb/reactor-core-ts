@@ -6,6 +6,7 @@ import {Context} from "@/context/context.js";
 import {AsyncQueue} from "@/internal/async-queue.js";
 import {toAsyncIterator} from "@/internal/iterable.js";
 import {Flux} from "@/publisher/flux.js";
+import {ParallelFlux} from "@/publisher/operators/parallel.js";
 import {flatten} from "@/publisher/operators/flat-map.js";
 import {collectPublisher, drainPublisher} from "@/internal/publisher-terminal.js";
 import {scheduleDelay} from "@/publisher/helpers.js";
@@ -91,8 +92,8 @@ declare module "@/publisher/flux.js" {
         /** Relays the first source between this source and another publisher to signal. */
         or(other: PublisherInput<T>): Flux<T>;
 
-        /** Returns this source as a browser single-threaded parallel-compatible view. */
-        parallel(...args: unknown[]): Flux<T>;
+        /** Splits demand across logical rails on the current JavaScript event loop. */
+        parallel(parallelism?: number, prefetch?: number): ParallelFlux<T>;
 
         /** Repeats this source when a companion publisher signals. */
         repeatWhen(companion: (signals: Flux<number>) => PublisherInput<unknown>): Flux<T>;
@@ -336,8 +337,8 @@ Flux.prototype.or = function or<T>(this: Flux<T>, other: PublisherInput<T>): Flu
     return Flux.firstWithSignal(this, other);
 };
 
-Flux.prototype.parallel = function parallel<T>(this: Flux<T>, ..._args: unknown[]): Flux<T> {
-    return this;
+Flux.prototype.parallel = function parallel<T>(this: Flux<T>, parallelism?: number, prefetch?: number): ParallelFlux<T> {
+    return ParallelFlux.split(this, parallelism, prefetch);
 };
 
 Flux.prototype.repeatWhen = function repeatWhen<T>(
