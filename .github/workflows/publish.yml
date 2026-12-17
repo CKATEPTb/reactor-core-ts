@@ -38,7 +38,5 @@ jobs:
       - name: Build package
         run: npm run build
 
-      - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish to npm with OIDC
         run: npm publish --provenance --access public
