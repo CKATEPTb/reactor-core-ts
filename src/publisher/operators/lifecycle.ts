@@ -12,6 +12,7 @@ import {withDiscard} from "@/internal/discard.js";
 import {consumePublisher, drainPublisher} from "@/internal/publisher-terminal.js";
 import {scheduleDelay} from "@/publisher/helpers.js";
 import {liftOneToOne, subscriberContext} from "@/publisher/operators/lift.js";
+import {shareFlux} from "@/publisher/operators/share.js";
 import {detachFlux} from "@/publisher/operators/detach.js";
 import {CONTINUE_ON_ERROR} from "@/publisher/operators/fusion.js";
 import {limitRateFlux} from "@/publisher/operators/limit-rate.js";
@@ -618,7 +619,7 @@ Flux.prototype.publish = function publish<T, R = T>(
 };
 
 Flux.prototype.publishNext = function publishNext<T>(this: Flux<T>) {
-    return this.next();
+    return this.shareNext();
 };
 
 Flux.prototype.replay = function replay<T>(
@@ -632,11 +633,11 @@ Flux.prototype.replay = function replay<T>(
 };
 
 Flux.prototype.share = function share<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return shareFlux(this);
 };
 
 Flux.prototype.shareNext = function shareNext<T>(this: Flux<T>) {
-    return this.next();
+    return this.next().share();
 };
 
 Flux.prototype.tag = function tag<T>(this: Flux<T>, _key: string, _value: string): Flux<T> {
