@@ -6,6 +6,7 @@ import {Context} from "@/context/context.js";
 import {AsyncQueue} from "@/internal/async-queue.js";
 import {toAsyncIterator} from "@/internal/iterable.js";
 import {Flux} from "@/publisher/flux.js";
+import {flatten} from "@/publisher/operators/flat-map.js";
 import {collectPublisher, drainPublisher} from "@/internal/publisher-terminal.js";
 import {scheduleDelay} from "@/publisher/helpers.js";
 import type {PublisherInput} from "@/publisher/types.js";
@@ -53,8 +54,8 @@ declare module "@/publisher/flux.js" {
         /** Maps each value to an iterable and merges the iterable values. */
         flatMapIterable<R>(mapper: (value: T) => Iterable<R>): Flux<R>;
 
-        /** Flat maps values while preserving source order. */
-        flatMapSequential<R>(mapper: (value: T) => PublisherInput<R>, concurrency?: number): Flux<R>;
+        /** Subscribes eagerly to bounded inner publishers and emits in source order. */
+        flatMapSequential<R>(mapper: (value: T) => PublisherInput<R>, concurrency?: number, prefetch?: number): Flux<R>;
 
         /** Flat maps values sequentially and delays mapper/source errors where possible. */
         flatMapSequentialDelayError<R>(mapper: (value: T) => PublisherInput<R>, concurrency?: number): Flux<R>;
@@ -223,9 +224,10 @@ Flux.prototype.flatMapIterable = function flatMapIterable<T, R>(
 Flux.prototype.flatMapSequential = function flatMapSequential<T, R>(
     this: Flux<T>,
     mapper: (value: T) => PublisherInput<R>,
-    _concurrency?: number
+    concurrency?: number,
+    prefetch?: number
 ): Flux<R> {
-    return this.concatMap(mapper);
+    return flatten(this, mapper, true, concurrency, prefetch);
 };
 
 Flux.prototype.flatMapSequentialDelayError = function flatMapSequentialDelayError<T, R>(
