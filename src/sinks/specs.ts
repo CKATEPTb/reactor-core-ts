@@ -30,19 +30,19 @@ const unicastSpec: UnicastSpec = Object.freeze({
 
 /** Shared builders for multicast many-valued sinks. */
 const multicastSpec: MulticastSpec = Object.freeze({
-    /** Creates a multicast sink that buffers when subscribers are temporarily absent. */
-    onBackpressureBuffer<T>() {
-        return new DefaultManySink<T>({mode: "multicast-buffer"});
+    /** Buffers warmup and waits for demand from every active subscriber. */
+    onBackpressureBuffer<T>(bufferSize = 256, autoCancel = true) {
+        return new DefaultManySink<T>({mode: "multicast-buffer", bufferSize, autoCancel});
     },
 
     /** Creates a multicast sink that fails emission when no subscriber can receive it. */
     directAllOrNothing<T>() {
-        return new DefaultManySink<T>({mode: "multicast-direct"});
+        return new DefaultManySink<T>({mode: "multicast-all"});
     },
 
     /** Creates a multicast sink that emits to currently available subscribers. */
     directBestEffort<T>() {
-        return new DefaultManySink<T>({mode: "multicast-direct"});
+        return new DefaultManySink<T>({mode: "multicast-best"});
     }
 });
 
@@ -93,8 +93,8 @@ const manySpec: ManySpec = Object.freeze({
 /** Shared unsafe builders for many-valued sinks that subscribe to upstream publishers. */
 const manyWithUpstreamSpec: ManyWithUpstreamSpec = Object.freeze({
     /** Creates a multicast sink that buffers and can subscribe to one upstream publisher. */
-    multicastOnBackpressureBuffer<T>() {
-        return new DefaultManySink<T>({mode: "multicast-buffer"});
+    multicastOnBackpressureBuffer<T>(bufferSize = 256, autoCancel = true) {
+        return multicastSpec.onBackpressureBuffer<T>(bufferSize, autoCancel);
     }
 });
 

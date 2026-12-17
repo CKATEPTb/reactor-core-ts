@@ -47,10 +47,8 @@ export const EmitFailureHandlers = {
 
     /** Retries non-serialized emissions until the busy-loop deadline expires. */
     busyLooping(durationMs: number): EmitFailureHandler {
-        return (signalType, emitResult) => {
-            const deadline = Date.now() + durationMs;
-            return signalType !== SignalType.ERROR && emitResult === EmitResult.FAIL_NON_SERIALIZED && Date.now() < deadline;
-        };
+        const deadline = Date.now() + durationMs;
+        return (_signalType, emitResult) => emitResult === EmitResult.FAIL_NON_SERIALIZED && Date.now() < deadline;
     }
 };
 
@@ -144,18 +142,18 @@ export interface UnicastSpec {
 /** Builder for sinks that can subscribe to one upstream publisher. */
 export interface ManyWithUpstreamSpec {
     /** Creates a multicast sink that buffers and can subscribe to one upstream publisher. */
-    multicastOnBackpressureBuffer<T>(): ManySink<T>;
+    multicastOnBackpressureBuffer<T>(bufferSize?: number, autoCancel?: boolean): ManySink<T>;
 }
 
 /** Builder for multicast many-valued sinks. */
 export interface MulticastSpec {
-    /** Creates a multicast sink with backpressure buffering. */
-    onBackpressureBuffer<T>(): ManySink<T>;
+    /** Buffers up to 256 values by default and shuts down when the last subscriber cancels unless disabled. */
+    onBackpressureBuffer<T>(bufferSize?: number, autoCancel?: boolean): ManySink<T>;
 
-    /** Creates a direct multicast sink that fails when no subscriber is present. */
+    /** Creates a direct multicast sink that requires demand from every subscriber. */
     directAllOrNothing<T>(): ManySink<T>;
 
-    /** Creates a direct best-effort multicast sink. */
+    /** Creates a direct multicast sink that skips only subscribers without demand. */
     directBestEffort<T>(): ManySink<T>;
 }
 
@@ -177,7 +175,7 @@ export interface ReplaySpec {
 /** Disposable type alias used by sink implementations. */
 export type SinkDisposable = Disposable;
 
-/** Repeatedly invokes an emission attempt or throws when failure is not recoverable. */
+/** Retries terminal emissions and ignores redundant signals after termination or cancellation. */
 export function emitOrThrow(
     signalType: SignalType,
     emit: () => EmitResult,
@@ -190,7 +188,8 @@ export function emitOrThrow(
             return;
         }
         if (!handler(signalType, result)) {
-            throw new EmissionException(result, cause);
+            if (result === EmitResult.FAIL_NON_SERIALIZED) throw new EmissionException(result, cause);
+            return;
         }
     }
 }

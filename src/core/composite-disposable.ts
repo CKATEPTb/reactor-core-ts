@@ -3,6 +3,7 @@
  * Reactive Streams core contracts and disposable helpers.
  */
 import type {Disposable} from "@/core/types.js";
+import {CompositeError} from "@/errors/classes.js";
 
 /** Disposable container that releases all registered children together. */
 export class CompositeDisposable implements Disposable {
@@ -58,10 +59,18 @@ export class CompositeDisposable implements Disposable {
             return;
         }
         if (disposables instanceof Set) {
+            let errors: unknown[] | undefined;
             for (const disposable of disposables) {
-                disposable.dispose();
+                try {
+                    disposable.dispose();
+                } catch (error) {
+                    (errors ??= []).push(error);
+                }
             }
             disposables.clear();
+            if (errors) {
+                throw errors.length === 1 ? errors[0] : new CompositeError(errors);
+            }
             return;
         }
         disposables.dispose();

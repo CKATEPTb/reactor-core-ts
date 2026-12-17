@@ -5,21 +5,64 @@
 import {CancelledError} from "@/errors/classes.js";
 import {doneResult, resolvedDoneResult} from "@/internal/iterable.js";
 
+/** FIFO with amortized constant-time reads and immediate release of consumed references. */
+export class Fifo<T> {
+    /** Storage is allocated only after the first write. */
+    private entries: Array<T | undefined> | undefined;
+    /** Index of the first unread entry. */
+    private head = 0;
+
+    /** Number of unread entries, including explicitly queued undefined values. */
+    public get size(): number {
+        return (this.entries?.length ?? 0) - this.head;
+    }
+
+    /** Appends one entry. */
+    public push(value: T): void {
+        (this.entries ??= []).push(value);
+    }
+
+    /** Returns the next entry of a nonempty queue without consuming it. */
+    public peek(): T {
+        return this.entries![this.head] as T;
+    }
+
+    /** Reads one entry from a nonempty queue. */
+    public poll(): T {
+        const entries = this.entries!;
+        const index = this.head++;
+        const value = entries[index] as T;
+        if (this.head === entries.length) {
+            entries.length = 0;
+            this.head = 0;
+        } else if (this.head >= 1024 && this.head * 2 >= entries.length) {
+            // Drop the oversized backing store once at least half the queue has drained.
+            this.entries = entries.slice(this.head);
+            this.head = 0;
+        } else {
+            entries[index] = undefined;
+        }
+        return value;
+    }
+
+    /** Releases all entries, including the backing array. */
+    public clear(): void {
+        this.entries = undefined;
+        this.head = 0;
+    }
+}
+
 /** Iterable queue used to bridge push-based producers to async iteration. */
 export class AsyncQueue<T> implements AsyncIterable<T> {
     /** Buffered values waiting for an async iterator consumer. */
-    private readonly values: T[] = [];
-    /** Index of the next buffered value to read. */
-    private valueHead = 0;
+    private readonly values = new Fifo<T>();
     /** Pending iterator requests waiting for a value or terminal signal. */
-    private readonly waiters: Array<{
+    private readonly waiters = new Fifo<{
         /** Resolves the pending iterator request. */
         resolve: (result: IteratorResult<T>) => void;
         /** Rejects the pending iterator request. */
         reject: (error: unknown) => void;
-    }> = [];
-    /** Index of the next pending waiter to consume. */
-    private waiterHead = 0;
+    }>();
     /** Tracks whether the queue has already reached a terminal state. */
     private closed = false;
     /** Tracks whether the queue has failed, including undefined failures. */
@@ -42,6 +85,7 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
                 return;
             }
             this.abortListener = () => {
+                this.values.clear();
                 this.error(new CancelledError());
             };
             signal.addEventListener("abort", this.abortListener, {once: true});
@@ -53,9 +97,8 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
         if (this.closed || this.failed) {
             return false;
         }
-        const waiter = this.nextWaiter();
-        if (waiter) {
-            waiter.resolve({done: false, value});
+        if (this.waiters.size) {
+            this.waiters.poll().resolve({done: false, value});
         } else {
             this.values.push(value);
         }
@@ -70,11 +113,9 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
         this.closed = true;
         this.clearAbortListener();
         const done = doneResult<T>();
-        for (let index = this.waiterHead; index < this.waiters.length; index += 1) {
-            const waiter = this.waiters[index]!;
-            waiter.resolve(done);
+        while (this.waiters.size) {
+            this.waiters.poll().resolve(done);
         }
-        this.clearWaiters();
     }
 
     /** Fails the queue and wakes pending consumers. */
@@ -85,16 +126,14 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
         this.failed = true;
         this.failure = error;
         this.clearAbortListener();
-        for (let index = this.waiterHead; index < this.waiters.length; index += 1) {
-            const waiter = this.waiters[index]!;
-            waiter.reject(this.failure);
+        while (this.waiters.size) {
+            this.waiters.poll().reject(this.failure);
         }
-        this.clearWaiters();
     }
 
     /** Returns the number of buffered values. */
     public size(): number {
-        return this.values.length - this.valueHead;
+        return this.values.size;
     }
 
     /** Returns this queue as an async iterator. */
@@ -104,11 +143,8 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
 
     /** Reads the next value or terminal signal. */
     public next(): Promise<IteratorResult<T>> {
-        if (this.valueHead < this.values.length) {
-            const value = this.values[this.valueHead] as T;
-            this.valueHead += 1;
-            this.compactValues();
-            return Promise.resolve({done: false, value});
+        if (this.values.size) {
+            return Promise.resolve({done: false, value: this.values.poll()});
         }
         if (this.failed) {
             return Promise.reject(this.failure);
@@ -123,55 +159,9 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
 
     /** Completes the queue from an async iterator return call. */
     public return(): Promise<IteratorResult<T>> {
+        this.values.clear();
         this.complete();
         return resolvedDoneResult<T>();
-    }
-
-    /** Returns the next pending waiter without shifting the backing array. */
-    private nextWaiter():
-        | {
-        /** Resolves the pending iterator request. */
-        resolve: (result: IteratorResult<T>) => void;
-        /** Rejects the pending iterator request. */
-        reject: (error: unknown) => void;
-    }
-        | undefined {
-        if (this.waiterHead >= this.waiters.length) {
-            return undefined;
-        }
-        const waiter = this.waiters[this.waiterHead]!;
-        this.waiterHead += 1;
-        this.compactWaiters();
-        return waiter;
-    }
-
-    /** Compacts consumed buffered values after enough reads have accumulated. */
-    private compactValues(): void {
-        if (this.valueHead === this.values.length) {
-            this.values.length = 0;
-            this.valueHead = 0;
-        } else if (this.valueHead > 1024 && this.valueHead * 2 > this.values.length) {
-            this.values.copyWithin(0, this.valueHead);
-            this.values.length -= this.valueHead;
-            this.valueHead = 0;
-        }
-    }
-
-    /** Compacts consumed waiters after enough resolved requests have accumulated. */
-    private compactWaiters(): void {
-        if (this.waiterHead === this.waiters.length) {
-            this.clearWaiters();
-        } else if (this.waiterHead > 1024 && this.waiterHead * 2 > this.waiters.length) {
-            this.waiters.copyWithin(0, this.waiterHead);
-            this.waiters.length -= this.waiterHead;
-            this.waiterHead = 0;
-        }
-    }
-
-    /** Clears all pending waiters and resets waiter indexing. */
-    private clearWaiters(): void {
-        this.waiters.length = 0;
-        this.waiterHead = 0;
     }
 
     /** Removes the abort listener once the queue no longer needs cancellation. */

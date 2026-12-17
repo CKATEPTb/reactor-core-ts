@@ -567,11 +567,11 @@ describe("demand-preserving operators", () => {
         expect(publisher.requests).toEqual([3]);
     });
 
-    it("does not leak unbounded iteration through a take limit", async () => {
+    it("keeps the request capped at take across a fused distinct stage", async () => {
         const publisher = new SynchronousRangePublisher(10);
 
         await expect(Flux.from(publisher).take(3).distinct().toArray()).resolves.toEqual([0, 1, 2]);
-        expect(publisher.requests).toEqual([1, 1, 1]);
+        expect(publisher.requests).toEqual([3]);
     });
 
     it("trampolines reentrant one-by-one demand through take", () => {

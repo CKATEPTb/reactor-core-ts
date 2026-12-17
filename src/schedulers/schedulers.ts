@@ -4,6 +4,7 @@
  */
 import type {DurationInput, Executor, Scheduler} from "@/schedulers/types.js";
 import {AnimationFrameScheduler} from "@/schedulers/animation-frame-scheduler.js";
+import {CooperativeScheduler} from "@/schedulers/cooperative-scheduler.js";
 import {DelayScheduler} from "@/schedulers/delay-scheduler.js";
 import {ExecutorScheduler} from "@/schedulers/executor-scheduler.js";
 import {ImmediateScheduler} from "@/schedulers/immediate-scheduler.js";
@@ -35,6 +36,11 @@ export const Schedulers = Object.freeze({
     /** Returns the shared macrotask scheduler. */
     macro(): Scheduler {
         return macroScheduler;
+    },
+
+    /** Creates a task scheduler with a soft CPU budget per publishOn batch, defaulting to 5 ms. */
+    cooperative(budgetMs = 5): Scheduler {
+        return new CooperativeScheduler(budgetMs);
     },
 
     /** Creates a scheduler that applies a default delay when one is not provided per call. */

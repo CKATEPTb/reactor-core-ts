@@ -123,13 +123,174 @@ const result = await Flux.just("1", "2", "bad", "3")
 - The mental model is more complex than `await fetch(...)`.
 - Debugging long chains takes discipline. Use small functions and meaningful
   operator boundaries.
-- It is not free. Every operator adds a small amount of work.
+- Every callback adds work. Adjacent synchronous transforms share execution machinery.
 - Browser APIs cannot always be paused. Some external sources may still produce
   values faster than your code consumes them.
 - Some Reactor compatibility operators are intentionally lightweight in the
-  browser implementation. For example, `metrics`, `name`, `tag`, `parallel` and
-  some backpressure operators mostly preserve API shape.
+  browser implementation. For example, `metrics`, `name` and `tag`
+  mostly preserve API shape.
 - For one tiny promise, plain `await` may be clearer.
+
+## Browser execution and memory
+
+### Upgrading from 3.2
+
+- Check any code that relies on asynchronous delivery of ready values. Scalar
+  `flatMap` results can arrive during `subscribe`. Its default concurrency is
+  now 256. Set an explicit limit appropriate to your workload.
+- Buffered multicast sinks default to 256 slots and auto-cancel when the last
+  subscriber leaves. Check emission results on overflow. Choose
+  `onBackpressureBuffer(size, false)` for a sink that must accept new readers
+  after a period with no subscribers.
+- `parallel`, `replay` and `onBackpressureBuffer` now implement their documented
+  behavior and validate their arguments. TypeScript checks their overloads.
+  Remove unused placeholder arguments when upgrading.
+
+### Pipeline execution
+
+Adjacent `map`, `filter`, `mapNotNull` and `doOnNext` calls in a Flux or Mono
+form one ordered pipeline automatically. The pipeline compiles on first use,
+shares its steps across subscriptions and keeps cancellation and demand local to
+each subscriber. It uses one subscriber for direct delivery or one generator for
+the transformations during iteration. Branching from an existing chain is safe.
+Operators such as `doOnRequest`, `take`, `publishOn` and `contextWrite` form
+boundaries. Callbacks run in their original order, including side effects.
+`skip`, `skipWhile`, `distinct`, `distinctUntilChanged` and
+`distinctUntilChangedDeep` can join the same pipeline. Each subscription
+owns its counters and history. `distinct` keeps every unique key until the
+subscription ends. Prefer `distinctUntilChanged` for repeated adjacent state.
+
+Direct subscriptions to `Flux.range`, ordinary arrays and scalar sources avoid
+intermediate iterators. `Mono.just`, single-value `Flux.just` and empty sources
+also have a fast path through fused `toArray`, `toPromise` and `block`.
+Callbacks still execute on every subscription. Explicit `undefined` remains
+different from an empty result in `toArray`.
+
+```ts
+const updates = incoming
+  .limitRate(64)
+  .filter(event => event.visible)
+  .map(event => event.payload)
+  .mapNotNull(payload => payload.title)
+  .share();
+
+const view = updates.subscribe(renderTitle);
+// On component cleanup
+view.dispose();
+```
+
+- `limitRate(64)` bounds upstream requests and replenishes after 48 items.
+  Use `limitRate(64, 0)` for strictly non-overlapping batches. A callback
+  subscription requests unbounded demand. Use a Subscriber for manual credit.
+- `publishOn(Schedulers.animationFrame(), 32)` requests a window of 32 items
+  and runs at most 32 deliveries in one scheduled task. Place it before the
+  expensive work. A partially filled batch can run immediately on the next
+  frame. The default prefetch is 256. A microtask scheduler can still delay
+  painting during a continuous burst.
+- `share()` connects on the first reader, coordinates demand across readers and
+  disconnects on the last cancellation. A new subscription after termination
+  starts a fresh Flux. `shareNext()` and `Mono.share()` retain their result.
+- `onBackpressureLatest()` is suitable for replaceable state. For events requiring
+  ordering, choose a bounded queue and an explicit overflow policy. These operators
+  request unbounded demand upstream, so place a request limit next to a cooperative
+  producer when needed. A browser event source may have no way to pause.
+- `doOnDiscard(Type, release)` after a filter or a backpressure boundary can
+  release dropped objects. Cleanup callbacks should be idempotent.
+- `Flux.cache()`, `replay().all()`, unbounded unicast and
+  `onBackpressureBuffer()` can retain unbounded data. For long-running streams,
+  prefer a bounded policy, `replay(50)`, or `share()` when no history is needed.
+  `Flux.cache(ttlMs)` limits history by age for new readers. Existing slow
+  readers can still retain unread values. The numeric cache argument here is
+  a duration in milliseconds, unlike Java's integer history overload.
+- The browser `replay(history, ttl)` view connects on the first subscription.
+  Its equivalent Java setup is `replay(history, ttl).autoConnect()`. This API
+  does not expose a manual `ConnectableFlux.connect()` lifecycle.
+- Buffered multicast sinks default to 256 slots and auto-cancel on the last
+  unsubscribe. Small sizes above one round up to at least eight slots and
+  then to a power of two. Explicit limits above ten million remain bounded.
+  Sink delivery is asynchronous and drains up to 256 values per microtask.
+- `map` preserves explicit JavaScript `null` and `undefined` results used for
+  UI resets and void signals. Use `mapNotNull` to skip both. Java Reactive Streams
+  forbids null elements. Promise-based blocking adapters, browser schedulers and
+  optional values are deliberate JavaScript adaptations.
+
+### Keeping the browser responsive
+
+Place a cooperative scheduling boundary **before** expensive synchronous work.
+Ordinary synchronous subscriptions still deliver inline. The cooperative
+scheduler samples elapsed time and adapts how often to check the budget. It
+yields via `scheduler.postTask` where available, with a timer fallback.
+
+```ts
+const scheduler = Schedulers.cooperative(5);
+const work = Flux.fromArray(rows)
+  .publishOn(scheduler, 1024)
+  .map(calculate)
+  .subscribe(update);
+
+// Component teardown
+work.dispose();
+scheduler.dispose();
+```
+
+The default 5 ms budget is a target per task. The prefetch argument bounds
+the number of items delivered per task and the upstream window. One slow
+callback or a synchronous upstream refill can exceed the budget. Yielding
+usually adds some elapsed time while allowing input and paint between tasks.
+
+### Asynchronous concurrency and demand
+
+- `flatMap(load, 8, 4)` runs up to eight inner publishers at once and requests
+  up to four items per inner. The default concurrency is now **256**, with
+  **32** items of prefetch per inner. Passing `Infinity` as concurrency
+  explicitly restores unbounded fan-out. Choose smaller limits for network
+  calls or large objects. Ready scalar publishers may now deliver synchronously.
+- `flatMapSequential(load, 8, 4)` starts work concurrently and emits in source
+  order. A stalled early publisher can delay delivery from later ones.
+- `switchMap` cancels the previous inner subscription immediately. It detaches
+  from obsolete promises. To stop actual network I/O use a source that aborts
+  the request on cancellation.
+
+```ts
+const updates = requests.parallel(4, 64)
+  .flatMap(load)
+  .runOn(Schedulers.cooperative(5), 16)
+  .map(format)
+  .sequential(8);
+```
+
+`parallel()` creates four logical rails by default. A single subscription
+distributes values round-robin to rails with demand. Each rail can wait on
+one asynchronous operation by default, or more with an explicit per-rail
+`flatMap` concurrency. `runOn` schedules each rail independently.
+`map`, `filter`, `mapNotNull`, `doOnNext`, `doOnRequest`, `flatMap` and
+`concatMap` stay on the rails. Other Flux operators work on the merged stream.
+`sequential()` merges ready values with a default prefetch of 32 per rail.
+Delivery across rails can be reordered. All callbacks share one JavaScript
+thread. For a single asynchronous stage, bounded `flatMap` alone costs less.
+
+### Measuring performance
+
+Run `npm run build` then `npm run benchmark` for repeated CPU workloads and
+approximate retained heap per handle under Node. The benchmark module also
+exports `benchmark(runtime)` and `retain(runtime, kind)` for browser measurements.
+Compare builds in the same engine with similar load. These are synthetic
+workloads. Measure frame times in your own application. Fusion does not yield to the event loop
+or move CPU-intensive user callbacks off the main thread.
+
+For browser comparisons preserve the previous build's `dist` directory
+outside the project before rebuilding. Run
+`npm run benchmark:browser -- /path/to/previous/dist 5`. The developer-side
+runner uses `playwright-core` (installed separately or supplied by setting
+`PLAYWRIGHT_CORE` to its entry file) and Chromium. Set `BROWSER_PATH` to a
+local Chrome or Edge executable if needed. No driver is shipped in the library.
+
+Each pair uses fresh pages in alternating order. CPU samples sum renderer
+process time across threads for fixed, checksum-checked workloads. Heap samples
+measure retained JavaScript bytes after forced GC. The stalled consumer requests
+zero items from a stream of 20,000 objects. The UI workload compares synchronous
+delivery in the previous build to opt-in cooperative delivery in the new build.
+Frame gaps are sampled with `requestAnimationFrame` in a headless browser.
 
 ## When To Use Mono, Flux, Sinks And Context
 
@@ -374,15 +535,15 @@ Every row below includes a minimal example.
 | `name` | Reactor-compatible name metadata hook. | `Mono.just(1).name("loadUser")` |
 | `ofType` | Keep the value only if it is an instance of a class. | `Mono.just(value).ofType(User)` |
 | `onErrorComplete` | Turn matching errors into empty completion. | `Mono.error(error).onErrorComplete()` |
-| `onErrorContinue` | Observe an error and continue where supported. | `Mono.error(error).onErrorContinue((e, v) => console.log(e))` |
+| `onErrorContinue` | Drop the input of a failed synchronous transform. | `Mono.just(raw).map(parse).onErrorContinue(report)` |
 | `onErrorStop` | Restore stop-on-error behavior. | `Mono.just(1).onErrorStop()` |
-| `onTerminateDetach` | Reactor-compatible detach hook. | `Mono.just(1).onTerminateDetach()` |
+| `onTerminateDetach` | Release subscription references after termination. | `Mono.just(1).onTerminateDetach()` |
 | `or` | Race with another publisher. | `Mono.never().or(Mono.just(1))` |
 | `publish` | Share this Mono with a transformer. | `Mono.just(1).publish(shared => shared.map(v => v + 1))` |
 | `repeatWhen` | Repeat under companion control. Returns `Flux`. | `Mono.just(1).repeatWhen(signals => signals.take(1))` |
 | `repeatWhenEmpty` | Repeat when empty. | `Mono.empty<number>().repeatWhenEmpty(signals => signals.take(1))` |
 | `retryWhen` | Retry under companion control. | `unstableMono.retryWhen(errors => errors.take(3))` |
-| `share` | Share the Mono result shape. | `Mono.just(1).share()` |
+| `share` | Share one source and reuse the result. Last-reader cancellation resets a pending load. | `Mono.just(1).share()` |
 | `singleOptional` | Emit the value or `undefined`. | `Mono.empty<number>().singleOptional()` |
 | `tag` | Reactor-compatible metadata hook. | `Mono.just(1).tag("kind", "demo")` |
 | `takeUntilOther` | Stop when another publisher signals. | `Mono.never().takeUntilOther(Mono.delay(100))` |
@@ -532,7 +693,7 @@ keep identity-comparison semantics.
 | `onErrorReturn` | Recover with a fixed value. | `Flux.error(error).onErrorReturn(0)` |
 | `onErrorMap` | Convert an error into another error. | `Flux.error("x").onErrorMap(e => new Error(String(e)))` |
 | `onErrorComplete` | Turn matching errors into completion. | `Flux.error(error).onErrorComplete()` |
-| `onErrorContinue` | Observe an error and continue where supported. | `Flux.error(error).onErrorContinue((e, v) => console.log(e))` |
+| `onErrorContinue` | Skip a failed map, filter or doOnNext input. A terminal source error still propagates. | `records.map(parse).onErrorContinue(report)` |
 | `onErrorStop` | Restore stop-on-error behavior. | `Flux.just(1).onErrorStop()` |
 | `retry` | Retry after failure. | `unstableFlux.retry(3)` |
 | `retryWhen` | Retry under companion control. | `unstableFlux.retryWhen(errors => errors.take(3))` |
@@ -543,12 +704,12 @@ keep identity-comparison semantics.
 
 | Method | What it does and why | Example |
 | --- | --- | --- |
-| `cache` | Replay the result to later subscribers. | `loadUsers().cache()` |
-| `share` | Share one subscription among subscribers where possible. | `Flux.interval(100).share()` |
+| `cache` | Stream and replay history, optionally with a TTL. | `loadUsers().cache(30_000)` |
+| `share` | Share one bounded, ref-counted connection across active readers. | `Flux.interval(100).share()` |
 | `shareNext` | Share and expose the next value as `Mono`. | `Flux.interval(100).shareNext()` |
 | `publish` | Share with a transformer. | `Flux.just(1).publish(shared => shared.map(v => v + 1))` |
 | `publishNext` | Publish the first value as a `Mono`. | `Flux.just(1, 2).publishNext()` |
-| `replay` | Reactor-compatible replay hook. | `Flux.just(1).replay()` |
+| `replay` | Share a source and keep the last values for new readers. | `Flux.range(1, 10).replay(2)` |
 | `contextWrite` | Add or change `Context` for upstream operators. | `Flux.deferContextual(ctx => Flux.just(ctx.get("id"))).contextWrite(Context.of("id", 1))` |
 | `contextCapture` | Reactor-compatible context capture hook. | `Flux.just(1).contextCapture()` |
 | `doFirst` | Run before subscription work starts. | `Flux.just(1).doFirst(() => console.log("first"))` |
@@ -569,13 +730,14 @@ keep identity-comparison semantics.
 | `name` | Reactor-compatible name metadata hook. | `Flux.just(1).name("numbers")` |
 | `tag` | Reactor-compatible key/value metadata hook. | `Flux.just(1).tag("kind", "demo")` |
 | `metrics` | Reactor-compatible metrics hook placeholder. | `Flux.just(1).metrics()` |
-| `onTerminateDetach` | Reactor-compatible detach hook. | `Flux.just(1).onTerminateDetach()` |
-| `limitRate` | Reactor-compatible request-shaping hook. | `Flux.range(1, 10).limitRate(2)` |
+| `onTerminateDetach` | Release upstream and downstream references at termination. | `Flux.just(1).onTerminateDetach()` |
+| `limitRate` | Split demand into finite batches with optional refill threshold. | `Flux.range(1, 10).limitRate(2)` |
 | `limitRequest` | Limit total requested values by taking `n`. | `Flux.range(1, 10).limitRequest(3)` |
-| `onBackpressureBuffer` | Reactor-compatible backpressure buffer hook. | `Flux.just(1).onBackpressureBuffer()` |
-| `onBackpressureDrop` | Reactor-compatible drop hook. | `Flux.just(1).onBackpressureDrop(v => console.log(v))` |
-| `onBackpressureError` | Reactor-compatible backpressure error hook. | `Flux.just(1).onBackpressureError()` |
-| `onBackpressureLatest` | Reactor-compatible latest-value hook. | `Flux.just(1).onBackpressureLatest()` |
+| `onBackpressureBuffer` | Buffer excess values. Size policies are `ERROR`, `DROP_OLDEST`, and `DROP_LATEST`. | `events.onBackpressureBuffer(128, "DROP_OLDEST")` |
+| `onBackpressureBuffer` | Combine age and size limits and observe evictions. | `events.onBackpressureBuffer(5000, 128, release)` |
+| `onBackpressureDrop` | Drop excess items and optionally observe each drop. | `Flux.just(1).onBackpressureDrop(v => console.log(v))` |
+| `onBackpressureError` | Fail on an item arriving without demand. | `Flux.just(1).onBackpressureError()` |
+| `onBackpressureLatest` | Keep only the most recent pending item. | `Flux.just(1).onBackpressureLatest()` |
 | `cancelOn` | Schedule cancellation work. | `Flux.never().cancelOn(Schedulers.timeout())` |
 
 ### Flux Time, Scheduler And Coordination Methods
@@ -587,7 +749,7 @@ keep identity-comparison semantics.
 | `delaySubscription` | Delay subscription start. | `Flux.just(1).delaySubscription(100)` |
 | `delayUntil` | Wait for a trigger per value. | `Flux.just(user).delayUntil(user => audit(user))` |
 | `timeout` | Fail or switch to fallback if values are too slow. | `Flux.never().timeout(100, Flux.just(0))` |
-| `publishOn` | Move downstream delivery to a scheduler. | `Flux.just(1).publishOn(Schedulers.microtask())` |
+| `publishOn` | Schedule bounded batches for downstream delivery. | `events.publishOn(Schedulers.animationFrame(), 32)` |
 | `subscribeOn` | Start subscription on a scheduler. | `Flux.from(fetchData()).subscribeOn(Schedulers.timeout())` |
 | `timestamp` | Pair each value with scheduler time. | `Flux.just("a").timestamp()` |
 | `elapsed` | Pair each value with elapsed time since previous value. | `Flux.just("a").elapsed()` |
@@ -600,7 +762,7 @@ keep identity-comparison semantics.
 | `index` | Add a zero-based index. | `Flux.just("a", "b").index()` |
 | `expand` | Breadth-first recursive expansion. | `Flux.just(1).expand(v => v < 3 ? Flux.just(v + 1) : Flux.empty())` |
 | `expandDeep` | Depth-first recursive expansion. | `Flux.just(root).expandDeep(node => node.children)` |
-| `parallel` | Reactor-compatible parallel hook; browser version stays lightweight. | `Flux.range(1, 3).parallel()` |
+| `parallel` | Distribute demand across logical rails on one event loop. | `Flux.range(1, 3).parallel(2).flatMap(load).sequential()` |
 
 ## Context
 
@@ -779,8 +941,8 @@ await sink.asMono().block();
 | --- | --- | --- |
 | `Sinks.many().unicast().onBackpressureBuffer<T>()` | One subscriber. Values emitted before the subscriber are buffered. | `const sink = Sinks.many().unicast().onBackpressureBuffer<number>();` |
 | `Sinks.many().unicast().onBackpressureError<T>()` | One subscriber. Emission fails when no subscriber can receive it. | `sink.tryEmitNext(1) === "FAIL_ZERO_SUBSCRIBER"` |
-| `Sinks.many().multicast().onBackpressureBuffer<T>()` | Many subscribers. Values can be buffered before subscribers appear. | `const sink = Sinks.many().multicast().onBackpressureBuffer<number>();` |
-| `Sinks.many().multicast().directAllOrNothing<T>()` | Many subscribers. Fails when no subscriber can receive the value. | `Sinks.many().multicast().directAllOrNothing<number>()` |
+| `Sinks.many().multicast().onBackpressureBuffer<T>()` | Shared buffer. Defaults to 256 and closes after the last cancellation. | `const sink = Sinks.many().multicast().onBackpressureBuffer<number>(64, false);` |
+| `Sinks.many().multicast().directAllOrNothing<T>()` | Every subscriber needs credit for the emission to succeed. | `Sinks.many().multicast().directAllOrNothing<number>()` |
 | `Sinks.many().multicast().directBestEffort<T>()` | Many subscribers. Emits to currently available subscribers. | `Sinks.many().multicast().directBestEffort<number>()` |
 | `Sinks.many().replay().all<T>()` | Remember every emitted value for late subscribers. | `Sinks.many().replay().all<number>()` |
 | `Sinks.many().replay().limit<T>(historySize)` | Remember only the last `historySize` values. | `Sinks.many().replay().limit<number>(10)` |
@@ -923,6 +1085,7 @@ Mono.delay({ minutes: 1, seconds: 30 });
 | `Schedulers.delay(ms)` | Uses `setTimeout` with a default delay. | You want a reusable one-shot delay scheduler. | `Schedulers.delay(250).schedule(task)` |
 | `Schedulers.interval(ms)` | Uses `setInterval` for periodic scheduling defaults. | You want a reusable periodic cadence. | `Schedulers.interval(1000).schedulePeriodically(tick)` |
 | `Schedulers.animationFrame()` | Uses `requestAnimationFrame` when available. | UI work should align with painting. | `Schedulers.animationFrame().schedule(render)` |
+| `Schedulers.cooperative(ms = 5)` | Slices delivery into time-bounded tasks. | Heavy bursts should yield to the browser. | `source.publishOn(Schedulers.cooperative(5), 1024)` |
 | `Schedulers.microtask()` | Alias of `micro()`. | Legacy explicit microtask naming. | `Flux.just(1).publishOn(Schedulers.microtask())` |
 | `Schedulers.timeout()` | Alias of `macro()`. | Legacy timeout-backed scheduling. | `Mono.delay(100, Schedulers.timeout())` |
 | `Schedulers.single()` | Alias of `micro()`. | Reactor-style single scheduler in browser code. | `Flux.just(1).subscribeOn(Schedulers.single())` |
@@ -1020,11 +1183,20 @@ Flux.interval(16, Schedulers.animationFrame())
 | --- | --- |
 | `npm run build` | Clean `dist`, build the package with Vite and emit declarations. |
 | `npm test` | Run type-checking, build, Vitest, Java oracle, API parity and package dry-run checks. |
+| `npm run benchmark` | Measure pipelines and retained handles after building the package. |
+| `npm run benchmark:browser -- path/to/old/dist` | Compare renderer CPU time, retained heap and frame gaps with a previous build. |
+| `node scripts/java-oracle-matrix.mjs --java` | Run the compiled Java reference directly and compare its output with `dist`. |
 | `npm run generate-fixtures` | Manually download Maven Reactor artifacts and regenerate the committed fixture. |
 
 Tests read only the committed fixture in `test/fixtures`. They never expect a
 local Project Reactor checkout next to this repository. The `generate-fixtures`
 script is manual and refreshes that fixture from Maven artifacts.
+
+The Java comparison targets [Reactor Core 3.8.6](https://projectreactor.io/docs/core/3.8.6/api/reactor/core/publisher/Flux.html)
+and [Reactive Streams 1.0.4](https://github.com/reactive-streams/reactive-streams-jvm/blob/v1.0.4/README.md).
+The API check compares method names. The behavioral oracle compares specific
+signals and request traces. The pairwise tests exercise operator composition.
+These checks do not certify every overload or JVM-specific feature.
 
 ## Practical Rules
 

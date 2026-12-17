@@ -53,7 +53,7 @@ export interface SynchronousSink<T> {
     /** Emits one value for the currently handled input. */
     next(value: T): void;
 
-    /** Completes without emitting a value for the current input. */
+    /** Completes the sequence after any value already emitted for this input. */
     complete(): void;
 
     /** Fails the sequence with an error. */

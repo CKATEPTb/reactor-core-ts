@@ -3,13 +3,14 @@
  * Flux, Mono and operator implementation modules.
  */
 import {TimeoutError} from "@/errors/classes.js";
-import {AsyncQueue} from "@/internal/async-queue.js";
-import {toAsyncIterator} from "@/internal/iterable.js";
+import {type AnyIterable, EMPTY_ITERABLE, isAsyncIterable, toAsyncIterator} from "@/internal/iterable.js";
 import {inheritIterationDemand} from "@/internal/iteration-demand.js";
 import {Flux} from "@/publisher/flux.js";
 import {raceIteratorWithTimeout, scheduleDelay, TIMEOUT} from "@/publisher/helpers.js";
+import {limitRateFlux} from "@/publisher/operators/limit-rate.js";
 import type {PublisherInput} from "@/publisher/types.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
+import {ScheduledTask} from "@/schedulers/scheduled-task.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
 
 declare module "@/publisher/flux.js" {
@@ -21,8 +22,8 @@ declare module "@/publisher/flux.js" {
         /** Fails or switches to a fallback when the source does not signal in time. */
         timeout(timeout: DurationInput, fallback?: PublisherInput<T>, scheduler?: Scheduler): Flux<T>;
 
-        /** Reschedules value delivery on the provided scheduler. */
-        publishOn(scheduler: Scheduler): Flux<T>;
+        /** Delivers at most prefetch values per task (default 256), yielding earlier on a cooperative scheduler. */
+        publishOn(scheduler: Scheduler, prefetch?: number): Flux<T>;
 
         /** Schedules subscription work on the provided scheduler. */
         subscribeOn(scheduler: Scheduler): Flux<T>;
@@ -88,34 +89,65 @@ Flux.prototype.timeout = function timeout<T>(
     });
 };
 
-Flux.prototype.publishOn = function publishOn<T>(this: Flux<T>, scheduler: Scheduler): Flux<T> {
-    const source = this;
-    return new Flux(async function* (signal, context) {
-        for await (const value of source.iterate(signal, context)) {
-            await scheduleDelay(scheduler, 0, signal);
-            yield value;
-        }
-    });
+Flux.prototype.publishOn = function publishOn<T>(this: Flux<T>, scheduler: Scheduler, prefetch = 256): Flux<T> {
+    return limitRateFlux(this, prefetch, prefetch, scheduler === Schedulers.immediate() ? undefined : scheduler);
 };
 
 Flux.prototype.subscribeOn = function subscribeOn<T>(this: Flux<T>, scheduler: Scheduler): Flux<T> {
+    if (scheduler === Schedulers.immediate()) {
+        return this;
+    }
     const source = this;
     return new Flux((signal, context) => {
-        const queue = new AsyncQueue<T>(signal);
+        if (signal.aborted) {
+            return EMPTY_ITERABLE;
+        }
+        // Schedule only source assembly. A background drain would buffer the whole
+        // sequence even when a browser consumer requests one item at a time.
+        let activate!: () => void;
+        const ready = new Promise<void>(resolve => { activate = resolve; });
+        let prepared: AnyIterable<T> | undefined;
+        const cancel = () => {
+            disposable.dispose();
+            activate();
+        };
         const disposable = scheduler.schedule(() => {
-            void (async () => {
-                try {
-                    for await (const value of source.iterate(signal, context)) {
-                        queue.push(value);
-                    }
-                    queue.complete();
-                } catch (error) {
-                    queue.error(error);
+            signal.removeEventListener("abort", cancel);
+            try {
+                const input = signal.aborted ? EMPTY_ITERABLE : source.iterate(signal, context);
+                if (isAsyncIterable<T>(input)) {
+                    // Publisher adapters subscribe when their iterator is created.
+                    const iterator = input[Symbol.asyncIterator]();
+                    prepared = {[Symbol.asyncIterator]: () => iterator};
+                } else {
+                    prepared = input;
                 }
-            })();
+            } catch (error) {
+                prepared = Flux.error<T>(() => error).iterate(signal, context);
+            }
+            activate();
         });
-        signal.addEventListener("abort", () => disposable.dispose(), {once: true});
-        return queue;
+        async function* readScheduled() {
+            await ready;
+            if (prepared && !signal.aborted) {
+                yield* prepared;
+            }
+        }
+        if (prepared) {
+            return prepared;
+        }
+        if (disposable.isDisposed()) {
+            throw new Error("subscribeOn scheduler rejected the task");
+        }
+        if (disposable instanceof ScheduledTask) disposable.onCancel(() => {
+            signal.removeEventListener("abort", cancel);
+            if (!signal.aborted) {
+                prepared = Flux.error<T>(new Error("subscribeOn scheduler was disposed")).iterate(signal, context);
+            }
+            activate();
+        });
+        signal.addEventListener("abort", cancel, {once: true});
+        return readScheduled();
     });
 };
 

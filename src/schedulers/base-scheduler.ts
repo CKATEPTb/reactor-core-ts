@@ -2,12 +2,12 @@
  * @packageDocumentation
  * Browser scheduler implementations and contracts.
  */
-import {BooleanDisposable} from "@/core/boolean-disposable.js";
 import {CompositeDisposable} from "@/core/composite-disposable.js";
 import type {Disposable} from "@/core/types.js";
 import {BasicWorker} from "@/schedulers/basic-worker.js";
 import {disposed} from "@/schedulers/disposed.js";
 import {toMillis} from "@/schedulers/duration.js";
+import {ScheduledTask} from "@/schedulers/scheduled-task.js";
 import type {DurationInput, Scheduler, SchedulerWorker} from "@/schedulers/types.js";
 
 /** Base implementation for browser schedulers that share lifecycle behavior. */
@@ -16,6 +16,8 @@ export abstract class BaseScheduler implements Scheduler {
     public readonly name: string;
     /** Tracks whether this scheduler has been disposed. */
     private disposed = false;
+    /** Pending work, allocated only when the first asynchronous task is scheduled. */
+    private tasks: CompositeDisposable | undefined;
 
     /** Creates a scheduler base with the provided name. */
     public constructor(name: string) {
@@ -35,21 +37,25 @@ export abstract class BaseScheduler implements Scheduler {
         if (this.disposed) {
             return disposed();
         }
-        const composite = new CompositeDisposable();
-        const start = this.schedule(() => {
-            if (composite.isDisposed()) {
-                return;
-            }
-            task();
-            const id = setInterval(() => {
-                if (!composite.isDisposed() && !this.disposed) {
-                    task();
+        const periodMs = Math.max(1, toMillis(period));
+        const periodic = this.track(task);
+        try {
+            const start = this.schedule(() => {
+                periodic.tick();
+                if (!periodic.isDisposed()) {
+                    const id = setInterval(() => periodic.tick(), periodMs);
+                    periodic.setCancellation(() => clearInterval(id));
                 }
-            }, Math.max(1, toMillis(period)));
-            composite.add(new BooleanDisposable(() => clearInterval(id)));
-        }, initialDelay);
-        composite.add(start);
-        return composite;
+            }, initialDelay);
+            // An immediate executor can already have installed the interval.
+            if (!start.isDisposed()) {
+                periodic.setCancellation(() => start.dispose());
+            }
+            return periodic;
+        } catch (error) {
+            periodic.dispose();
+            throw error;
+        }
     }
 
     /** Creates a worker that tracks tasks for grouped disposal. */
@@ -57,9 +63,11 @@ export abstract class BaseScheduler implements Scheduler {
         return new BasicWorker(this);
     }
 
-    /** Marks this scheduler as disposed. */
+    /** Cancels all outstanding work and rejects future scheduling. */
     public dispose(): void {
         this.disposed = true;
+        this.tasks?.dispose();
+        this.tasks = undefined;
     }
 
     /** Returns true when this scheduler is disposed. */
@@ -72,16 +80,19 @@ export abstract class BaseScheduler implements Scheduler {
         return this.disposed ? disposed() : undefined;
     }
 
+    /** Registers a pending task so disposal cancels the underlying browser resource. */
+    protected track(task: () => void): ScheduledTask {
+        return new ScheduledTask(task, this.tasks ??= new CompositeDisposable());
+    }
+
     /** Schedules a timeout-backed task with disposal and disposed-state checks. */
     protected scheduleTimeout(task: () => void, delayMs = 0): Disposable {
         if (this.disposed) {
             return disposed();
         }
-        const id = setTimeout(() => {
-            if (!this.disposed) {
-                task();
-            }
-        }, delayMs);
-        return new BooleanDisposable(() => clearTimeout(id));
+        const pending = this.track(task);
+        const id = setTimeout(pending.run, delayMs);
+        pending.setCancellation(() => clearTimeout(id));
+        return pending;
     }
 }

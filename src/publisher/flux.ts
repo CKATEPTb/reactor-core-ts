@@ -2,7 +2,6 @@
  * @packageDocumentation
  * Flux, Mono and operator implementation modules.
  */
-import {BooleanDisposable} from "@/core/boolean-disposable.js";
 import {addCap, UNBOUNDED_DEMAND} from "@/core/demand.js";
 import type {Disposable} from "@/core/types.js";
 import {Context} from "@/context/context.js";
@@ -29,8 +28,11 @@ import {mapIterable} from "@/internal/iterable-transform.js";
 import {collectPublisher, drainPublisher as drainPublisherDirect, lastPublisherValue} from "@/internal/publisher-terminal.js";
 import {eventSource, type WebSocketFluxOptions, webSocketSource} from "@/publisher/browser-sources.js";
 import type {Publisher} from "@/publisher/publisher.js";
-import {addCancelCallback, type CancelCallbacks, isSubscriber, runCancelCallbacks, scheduleDelay} from "@/publisher/helpers.js";
+import {addCancelCallback, type CancelCallbacks, isSubscriber, runCancelCallbacks, scheduleDelay, sourceFailure, subscribeFailure} from "@/publisher/helpers.js";
 import {IterableSubscription} from "@/subscription/iterable-subscription.js";
+import {ArraySubscription} from "@/subscription/array-subscription.js";
+import {RangeSubscription} from "@/subscription/range-subscription.js";
+import {SCALAR_VALUE, type ScalarSource, ScalarSubscription} from "@/subscription/scalar-subscription.js";
 import type {FluxSinkCallback, PublisherInput, SourceFactory} from "@/publisher/types.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
@@ -53,10 +55,13 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
         if (values.length === 0) {
             return Flux.empty<T>();
         }
+        if (values.length === 1) {
+            return new ScalarFlux<T>(throwIfNullish(values[0], "value"));
+        }
         for (const value of values) {
             throwIfNullish(value, "value");
         }
-        return Flux.fromIterable(values);
+        return new ArrayFlux(values);
     }
 
     /** Creates a Flux from an array-like readonly value list. */
@@ -77,8 +82,8 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
     /** Creates a Flux from a JavaScript iterable. */
     public static fromIterable<T>(values: Iterable<T>): Flux<T> {
         throwIfNullish(values, "values");
-        if (Array.isArray(values) && values.length === 0) {
-            return Flux.empty<T>();
+        if (Array.isArray(values)) {
+            return values.length === 0 ? Flux.empty<T>() : new ArrayFlux<T>(values);
         }
         return new Flux(() => values);
     }
@@ -172,9 +177,7 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
 
     /** Creates a Flux that terminates with the provided error. */
     public static error<T = never>(error: unknown | (() => unknown)): Flux<T> {
-        return new Flux(async function* () {
-            throw typeof error === "function" ? (error as () => unknown)() : error;
-        });
+        return new FailedFlux<T>(error);
     }
 
     /** Defers source creation until subscription time. */
@@ -292,11 +295,7 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
         if (count === 0) {
             return Flux.empty<number>();
         }
-        return new Flux(function* () {
-            for (let i = 0; i < count; i += 1) {
-                yield start + i;
-            }
-        });
+        return new RangeFlux(start, count);
     }
 
     /** Creates an interval Flux that emits incrementing numbers. */
@@ -720,22 +719,9 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
             return;
         }
 
-        let subscription: Subscription | undefined;
-        const disposable = new BooleanDisposable(() => subscription?.cancel());
-        const subscriber: Subscriber<T> & IterationDemandAware = {
-            /** Advertises the callback subscriber's fixed unbounded demand before assembly. */
-            [ITERATION_DEMAND_HINT]: () => UNBOUNDED_DEMAND,
-            /** Stores the subscription and requests unbounded demand. */
-            onSubscribe(nextSubscription) {
-                subscription = nextSubscription;
-                nextSubscription.request(UNBOUNDED_DEMAND);
-            },
-            onNext: subscriberOrNext ?? noopSubscriberCallback,
-            onError,
-            onComplete
-        };
+        const subscriber = new CallbackSubscriber(subscriberOrNext ?? noopSubscriberCallback, onError, onComplete);
         this.subscribeActual(subscriber);
-        return disposable;
+        return subscriber;
     }
 
     /** Subscribes a normalized Reactive Streams subscriber to this Flux. */
@@ -744,7 +730,7 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
         const subscription = new IterableSubscription(this, subscriber, context);
         subscription.start();
         subscriber.onSubscribe(subscription);
-        subscription.deliverStartFailure();
+        subscription.deliverStartSignal();
     }
 
     /** Returns the lazy iterable backing this Flux for internal operator composition. */
@@ -782,17 +768,162 @@ export class Flux<T> implements Publisher<T>, AsyncIterable<T> {
 
     /** Collects all values into an array. */
     public toArray(): Promise<T[]> {
-        return collectPublisher(this, new AbortController().signal, Context.empty());
+        if (SCALAR_VALUE in this) {
+            const value = (this as ScalarSource<T>)[SCALAR_VALUE];
+            return Promise.resolve(value === undefined ? [] : [value]);
+        }
+        return collectPublisher(this, undefined, Context.empty());
     }
 
     /** Resolves to the last emitted value, or undefined for an empty source. */
     public toPromise(): Promise<T | undefined> {
-        return lastPublisherValue(this, new AbortController().signal, Context.empty());
+        if (SCALAR_VALUE in this) return Promise.resolve((this as ScalarSource<T>)[SCALAR_VALUE]);
+        return lastPublisherValue(this, undefined, Context.empty());
+    }
+}
+
+/** A callback subscription releases all user closures and the upstream on every exit path. */
+class CallbackSubscriber<T> implements Subscriber<T>, Disposable, IterationDemandAware {
+    /** Active upstream, including asynchronous onSubscribe handshakes. */
+    private upstream: Subscription | undefined;
+
+    /** Keeps user callbacks only while there can still be signals. */
+    public constructor(
+        private next: ((value: T) => void) | undefined,
+        private error: ((error: unknown) => void) | undefined,
+        private complete: (() => void) | undefined
+    ) {}
+
+    /** Advertises the callback subscriber's fixed demand before assembly. */
+    public [ITERATION_DEMAND_HINT](): number {
+        return UNBOUNDED_DEMAND;
+    }
+
+    /** Rejects duplicate subscriptions and late handshakes after disposal. */
+    public onSubscribe(subscription: Subscription): void {
+        if (!this.next || this.upstream) {
+            subscription.cancel();
+            return;
+        }
+        this.upstream = subscription;
+        subscription.request(UNBOUNDED_DEMAND);
+    }
+
+    /** Relays a value while the subscriber is active. */
+    public onNext(value: T): void {
+        this.next?.(value);
+    }
+
+    /** Forwards one error, with no redundant upstream cancellation. */
+    public onError(error: unknown): void {
+        const callback = this.error;
+        this.clear();
+        callback?.(error);
+    }
+
+    /** Finishes before invoking the completion callback. */
+    public onComplete(): void {
+        const callback = this.complete;
+        this.clear();
+        callback?.();
+    }
+
+    /** Cancels at most once, even when the source calls back from cancel. */
+    public dispose(): void {
+        const upstream = this.upstream;
+        this.clear();
+        upstream?.cancel();
+    }
+
+    /** Returns true after cancellation, error or completion. */
+    public isDisposed(): boolean {
+        return this.next === undefined;
+    }
+
+    /** Disconnects the graph so retaining a finished handle is inexpensive. */
+    private clear(): void {
+        this.next = this.error = this.complete = this.upstream = undefined;
+    }
+}
+
+/** A known Flux value, or the shared empty Flux when no value is present. */
+class ScalarFlux<T> extends Flux<T> implements ScalarSource<T> {
+    /** Trusted value for direct subscription and inner scalar shortcuts. */
+    public readonly [SCALAR_VALUE]: T | undefined;
+
+    /** Keep explicit pull iteration lazy and independent of direct subscribers. */
+    public constructor(value: T | undefined) {
+        super(() => value === undefined ? EMPTY_ITERABLE : [value]);
+        this[SCALAR_VALUE] = value;
+    }
+
+    /** Delivers without allocating a controller or an iterator. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        ScalarSubscription.subscribe(subscriber, this[SCALAR_VALUE]);
+    }
+}
+
+/** A live array source with a direct path for native iteration. */
+class ArrayFlux<T> extends Flux<T> {
+    /** Retains the original array so each subscription sees subsequent mutations. */
+    public constructor(private readonly items: readonly T[]) {
+        super(() => items);
+    }
+
+    /** Preserve custom iterator and async iterator semantics, including their teardown. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        if (!hasNativeArrayIterator(this.items)) {
+            super.subscribeActual(subscriber);
+            return;
+        }
+        (subscriber as CoreSubscriber<T>).currentContext?.();
+        subscriber.onSubscribe(new ArraySubscription(subscriber, this.items));
+    }
+}
+
+/** Check on each subscription because callers can install a different iterator later. */
+function hasNativeArrayIterator(items: readonly unknown[]): boolean {
+    try {
+        return Object.getPrototypeOf(items) === Array.prototype &&
+            !(Symbol.asyncIterator in items) &&
+            !Object.prototype.hasOwnProperty.call(items, Symbol.iterator) &&
+            items[Symbol.iterator] === Array.prototype.values;
+    } catch {
+        // Let normal iterable assembly report errors from revoked proxies after onSubscribe.
+        return false;
+    }
+}
+
+/** A numeric range has no resource to close and its last position is known in advance. */
+class RangeFlux extends Flux<number> {
+    /** Keep lazy iteration available to pull-based operators and explicit async iterators. */
+    public constructor(private readonly start: number, private readonly rangeLength: number) {
+        super(function* () {
+            for (let i = 0; i < rangeLength; i++) yield start + i;
+        });
+    }
+
+    /** Push directly without allocating an AbortController or per-value iterator results. */
+    protected override subscribeActual(subscriber: Subscriber<number>): void {
+        subscriber.onSubscribe(new RangeSubscription(subscriber, this.start, this.rangeLength));
+    }
+}
+
+/** Error-only Flux whose terminal signal does not depend on downstream demand. */
+class FailedFlux<T> extends Flux<T> {
+    /** Defers the error for explicit async iteration. */
+    public constructor(private readonly failure: unknown) {
+        super(async function* () { throw sourceFailure(failure); });
+    }
+
+    /** Sends onSubscribe before onError even if no credit is granted. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        subscribeFailure(subscriber, this.failure);
     }
 }
 
 /** Shared stateless empty Flux instance. */
-const EMPTY_FLUX = new Flux<never>(() => EMPTY_ITERABLE);
+const EMPTY_FLUX = new ScalarFlux<never>(undefined);
 
 /** Shared stateless never Flux instance. */
 const NEVER_FLUX = new Flux<never>(signal => neverIterable(signal));
@@ -821,7 +952,7 @@ function fromPublisher<T>(publisher: Publisher<T>): Flux<T> {
 class PublisherFlux<T> extends Flux<T> {
     /** Creates a direct Flux adapter for a Reactive Streams publisher. */
     public constructor(private readonly publisher: Publisher<T>) {
-        super(signal => publisherAsyncIterable(publisher, signal));
+        super((signal, context) => publisherAsyncIterable(publisher, signal, context));
     }
 
     /** Subscribes directly so request amounts are not converted to iterator pulls. */
@@ -831,7 +962,7 @@ class PublisherFlux<T> extends Flux<T> {
 }
 
 /** Adapts a publisher to pull-based async iteration without requesting it unboundedly. */
-function publisherAsyncIterable<T>(publisher: Publisher<T>, signal: AbortSignal): AsyncIterable<T> {
+function publisherAsyncIterable<T>(publisher: Publisher<T>, signal: AbortSignal, context: Context): AsyncIterable<T> {
     return {
         /** Creates one pull-based iterator and its dedicated publisher subscription. */
         [Symbol.asyncIterator]() {
@@ -857,7 +988,9 @@ function publisherAsyncIterable<T>(publisher: Publisher<T>, signal: AbortSignal)
             } else {
                 signal.addEventListener("abort", cancel, {once: true});
                 try {
-                    publisher.subscribe({
+                    const subscriber: CoreSubscriber<T> = {
+                        /** Preserves context across a direct Publisher to async iteration boundary. */
+                        currentContext: () => context,
                         /** Stores the upstream and drains any pulls made before onSubscribe. */
                         onSubscribe(nextSubscription) {
                             if (subscription || terminated) {
@@ -893,7 +1026,8 @@ function publisherAsyncIterable<T>(publisher: Publisher<T>, signal: AbortSignal)
                             cleanup();
                             queue.complete();
                         }
-                    });
+                    };
+                    publisher.subscribe(subscriber);
                 } catch (error) {
                     terminated = true;
                     cleanup();

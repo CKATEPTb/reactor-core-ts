@@ -3,6 +3,7 @@
  * Flux, Mono and operator implementation modules.
  */
 import {Flux} from "@/publisher/flux.js";
+import {fuseFlux} from "@/publisher/operators/fusion.js";
 import {liftOneToOne} from "@/publisher/operators/lift.js";
 
 declare module "@/publisher/flux.js" {
@@ -23,23 +24,7 @@ declare module "@/publisher/flux.js" {
 }
 
 Flux.prototype.doOnNext = function doOnNext<T>(this: Flux<T>, callback: (value: T) => void): Flux<T> {
-    const source = this;
-    return liftOneToOne(
-        source,
-        async function* (signal, context) {
-            for await (const value of source.iterate(signal, context)) {
-                callback(value);
-                yield value;
-            }
-        },
-        () => ({
-            /** Runs the side effect and retains the original value. */
-            onNext(value) {
-                callback(value);
-                return value;
-            }
-        })
-    );
+    return fuseFlux(this, "peek", callback);
 };
 
 Flux.prototype.doOnError = function doOnError<T>(this: Flux<T>, callback: (error: unknown) => void): Flux<T> {

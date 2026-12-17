@@ -3,9 +3,9 @@
  * Flux, Mono and operator implementation modules.
  */
 import type {ContextView} from "@/context/context-view.js";
-import {filterIterable, mapIterable} from "@/internal/iterable-transform.js";
+import {throwIfNullish} from "@/errors/helpers.js";
+import {fuseFlux} from "@/publisher/operators/fusion.js";
 import {Flux} from "@/publisher/flux.js";
-import {liftFilter, liftOneToOne} from "@/publisher/operators/lift.js";
 import type {Mapper, PublisherInput, SynchronousSink} from "@/publisher/types.js";
 import {Signal} from "@/signal/signal.js";
 
@@ -42,12 +42,7 @@ declare module "@/publisher/flux.js" {
 }
 
 Flux.prototype.map = function map<T, R>(this: Flux<T>, mapper: Mapper<T, R>): Flux<R> {
-    const source = this;
-    return liftOneToOne(
-        source,
-        (signal, context) => mapIterable(source.iterate(signal, context), mapper),
-        () => ({onNext: mapper})
-    );
+    return fuseFlux(this, "map", mapper);
 };
 
 Flux.prototype.cast = function cast<T, R>(this: Flux<T>): Flux<R> {
@@ -55,12 +50,7 @@ Flux.prototype.cast = function cast<T, R>(this: Flux<T>): Flux<R> {
 };
 
 Flux.prototype.filter = function filter<T>(this: Flux<T>, predicate: (value: T) => boolean): Flux<T> {
-    const source = this;
-    return liftFilter(
-        source,
-        (signal, context) => filterIterable(source.iterate(signal, context), predicate),
-        predicate
-    );
+    return fuseFlux(this, "filter", predicate);
 };
 
 Flux.prototype.handle = function handle<T, R>(
@@ -69,31 +59,35 @@ Flux.prototype.handle = function handle<T, R>(
 ): Flux<R> {
     const source = this;
     return new Flux(async function* (signal, context) {
-        for await (const value of source.iterate(signal, context)) {
-            let done = false;
-            let output: R | undefined;
-            const sink: SynchronousSink<R> = {
-                /** Emits one mapped value for the current source value. */
-                next(nextValue) {
-                    if (done) {
-                        throw new Error("SynchronousSink allows only one signal per source value");
-                    }
-                    output = nextValue;
-                    done = true;
-                },
-                /** Suppresses emission for the current source value. */
-                complete() {
-                    done = true;
-                },
-                /** Fails the sequence with the provided error. */
-                error(error) {
-                    throw error;
-                }
-            };
-            handler(value, sink);
-            if (done && output !== undefined) {
-                yield output;
+        let output: R | undefined;
+        let stopped = false;
+        let failure: unknown;
+        const sink: SynchronousSink<R> = {
+            /** A handler can emit at most one value before its terminal signal. */
+            next(value) {
+                if (stopped || output !== undefined) throw new Error("SynchronousSink already signalled");
+                output = throwIfNullish(value, "sink value");
+            },
+            /** Stops the entire sequence after the pending value, if any. */
+            complete() {
+                if (stopped) throw new Error("SynchronousSink already terminated");
+                stopped = true;
+            },
+            /** A preceding next is delivered before the failure. */
+            error(error) {
+                if (stopped) throw new Error("SynchronousSink already terminated");
+                failure = throwIfNullish(error, "sink error");
+                stopped = true;
             }
+        };
+        for await (const value of source.iterate(signal, context)) {
+            handler(value, sink);
+            if (output !== undefined) {
+                yield output;
+                output = undefined;
+            }
+            if (failure !== undefined) throw failure;
+            if (stopped) return;
         }
     });
 };

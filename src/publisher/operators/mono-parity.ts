@@ -4,11 +4,19 @@
  */
 import {Context} from "@/context/context.js";
 import type {ContextView} from "@/context/context-view.js";
+import {UNBOUNDED_DEMAND} from "@/core/demand.js";
+import type {Disposable} from "@/core/types.js";
+import {NoSuchElementError} from "@/errors/classes.js";
+import {EMPTY_ITERABLE} from "@/internal/iterable.js";
+import {consumePublisher} from "@/internal/publisher-terminal.js";
 import {Flux} from "@/publisher/flux.js";
+import {fuseMono} from "@/publisher/operators/fusion.js";
 import {Mono} from "@/publisher/mono.js";
 import type {FluxTapListener} from "@/publisher/operators/lifecycle.js";
 import type {Timed} from "@/publisher/operators/coordination.js";
 import type {PublisherInput} from "@/publisher/types.js";
+import {toMillis} from "@/schedulers/duration.js";
+import {Schedulers} from "@/schedulers/schedulers.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
 import {Signal} from "@/signal/signal.js";
 import type {Subscription} from "@/subscription/subscription.js";
@@ -16,10 +24,10 @@ import type {Subscription} from "@/subscription/subscription.js";
 declare module "@/publisher/mono.js" {
     /** Reactor methods that are exposed directly on Mono rather than only through Flux inheritance. */
     interface Mono<T> {
-        /** Replays the Mono result to later subscribers. */
+        /** Shares one load and replays its value, completion or error until the optional TTL expires. */
         cache(ttl?: DurationInput, scheduler?: Scheduler): Mono<T>;
 
-        /** Invalidates a cached value when the predicate accepts it. */
+        /** Rechecks a cached value on late subscriptions and reloads when the predicate accepts it. */
         cacheInvalidateIf(predicate: (value: T) => boolean): Mono<T>;
 
         /** Invalidates a cached value when the generated trigger completes. */
@@ -103,7 +111,7 @@ declare module "@/publisher/mono.js" {
         /** Completes instead of failing when the optional predicate accepts the error. */
         onErrorComplete(predicate?: (error: unknown) => boolean): Mono<T>;
 
-        /** Continues with completion after invoking an error continuation callback. */
+        /** Drops a failing input in compatible upstream operators, preserving terminal errors. */
         onErrorContinue(callback: (error: unknown, value: T | undefined) => void): Mono<T>;
 
         /** Stops error continuation mode. */
@@ -127,7 +135,7 @@ declare module "@/publisher/mono.js" {
         /** Retries this Mono when a companion publisher signals. */
         retryWhen(companion: (errors: Flux<unknown>) => PublisherInput<unknown>): Mono<T>;
 
-        /** Returns a shared browser view of this Mono. */
+        /** Shares the source result, cancelling unfinished work when its last subscriber cancels. */
         share(): Mono<T>;
 
         /** Emits the value or undefined when this Mono is empty. */
@@ -153,23 +161,164 @@ declare module "@/publisher/mono.js" {
     }
 }
 
-Mono.prototype.cache = function cache<T>(this: Mono<T>, ttl?: DurationInput, scheduler?: Scheduler): Mono<T> {
-    return new Mono((signal, context) => Flux.prototype.cache.call(this, ttl, scheduler).iterate(signal, context));
+/** Controls how a completed value is evicted and whether the last subscriber can cancel a load. */
+type CachePolicy<T> =
+    | {kind: "cache"; ttl: number; scheduler: Scheduler}
+    | {kind: "share"}
+    | {kind: "predicate"; invalidate: (value: T) => boolean}
+    | {kind: "trigger"; trigger: (value: T) => PublisherInput<unknown>; onInvalidate: ((value: T) => void) | undefined};
+
+/** One cache load. Removable waiters avoid retaining cancelled subscribers on a pending promise. */
+type CacheLoad<T> = {
+    controller: AbortController;
+    waiters: Set<(result: Signal<T>) => void>;
+};
+
+/** Replays an already available signal without scheduling another asynchronous source. */
+function replayMono<T>(result: Signal<T>): Iterable<T> {
+    if (result.isOnError()) {
+        throw result.error;
+    }
+    return result.isOnNext() ? [result.value as T] : EMPTY_ITERABLE;
+}
+
+/** Keeps one terminal signal per assembled Mono and coordinates concurrent cache misses. */
+function sharedMono<T>(source: Mono<T>, policy: CachePolicy<T>): Mono<T> {
+    let cached: Signal<T> | undefined;
+    let loading: CacheLoad<T> | undefined;
+    let expiresAt: number | undefined;
+    let timer: Disposable | undefined;
+
+    const invalidate = () => {
+        const previous = cached;
+        cached = undefined;
+        expiresAt = undefined;
+        timer?.dispose();
+        timer = undefined;
+        if (previous && policy.kind === "trigger") {
+            try {
+                policy.onInvalidate?.(previous.value as T);
+            } catch {
+                // A failed cleanup callback cannot undo invalidation or replace a terminal signal.
+            }
+        }
+    };
+
+    const expire = () => {
+        if (policy.kind !== "cache" || expiresAt === undefined) return;
+        const remaining = expiresAt - policy.scheduler.now();
+        if (remaining <= 0) {
+            invalidate();
+        } else {
+            // Browser timer delays are signed 32-bit milliseconds.
+            timer = policy.scheduler.schedule(expire, Math.min(remaining, 2_147_483_647));
+        }
+    };
+
+    const finish = (load: CacheLoad<T>, result: Signal<T>) => {
+        if (load !== loading) {
+            return;
+        }
+        loading = undefined;
+        let trigger: Flux<unknown> | undefined;
+        if (policy.kind === "cache" || policy.kind === "share" || result.isOnNext()) {
+            cached = result;
+            try {
+                if (policy.kind === "cache" && Number.isFinite(policy.ttl)) {
+                    if (policy.ttl === 0) {
+                        cached = undefined;
+                    } else {
+                        expiresAt = policy.scheduler.now() + policy.ttl;
+                        expire();
+                    }
+                } else if (policy.kind === "trigger") {
+                    trigger = Flux.from(policy.trigger(result.value as T));
+                }
+            } catch (error) {
+                invalidate();
+                result = Signal.error(error);
+            }
+        } else if (result.isOnComplete()) {
+            result = Signal.error(new NoSuchElementError());
+        }
+        for (const resolve of load.waiters) {
+            resolve(result);
+        }
+        load.waiters.clear();
+        trigger?.subscribe(undefined, invalidate, invalidate);
+    };
+
+    return new Mono((signal, context) => {
+        if (signal.aborted) {
+            return EMPTY_ITERABLE;
+        }
+        if (expiresAt !== undefined && policy.kind === "cache" && policy.scheduler.now() >= expiresAt) {
+            invalidate();
+        }
+        if (cached && policy.kind === "predicate") {
+            try {
+                if (policy.invalidate(cached.value as T)) {
+                    cached = undefined;
+                }
+            } catch (error) {
+                cached = undefined;
+                throw error;
+            }
+        }
+        if (cached) {
+            return replayMono(cached);
+        }
+        const first = !loading;
+        const load: CacheLoad<T> = loading ??= {controller: new AbortController(), waiters: new Set()};
+        const pending = new Promise<Signal<T>>(resolve => {
+            const deliver = (result: Signal<T>) => {
+                signal.removeEventListener("abort", cancel);
+                resolve(result);
+            };
+            const cancel = () => {
+                load.waiters.delete(deliver);
+                resolve(Signal.complete());
+                if (policy.kind !== "cache" && load === loading && load.waiters.size === 0) {
+                    loading = undefined;
+                    load.controller.abort();
+                }
+            };
+            load.waiters.add(deliver);
+            signal.addEventListener("abort", cancel, {once: true});
+        });
+        if (first) {
+            let next: Signal<T> | undefined;
+            void consumePublisher<T, Signal<T>>(source, load.controller.signal, context, UNBOUNDED_DEMAND, {
+                onNext: value => {
+                    next = Signal.next(value);
+                    return false;
+                },
+                result: () => next ?? Signal.complete()
+            }).then(result => finish(load, result), error => finish(load, Signal.error(error)));
+        }
+        return (async function* () {
+            yield* replayMono(await pending);
+        })();
+    });
+}
+
+Mono.prototype.cache = function cache<T>(this: Mono<T>, ttl?: DurationInput, scheduler = Schedulers.timeout()): Mono<T> {
+    return sharedMono(this, {kind: "cache", ttl: ttl === undefined ? Infinity : toMillis(ttl), scheduler});
 };
 
 Mono.prototype.cacheInvalidateIf = function cacheInvalidateIf<T>(
     this: Mono<T>,
-    _predicate: (value: T) => boolean
+    predicate: (value: T) => boolean
 ): Mono<T> {
-    return this.cache();
+    return sharedMono(this, {kind: "predicate", invalidate: predicate});
 };
 
 Mono.prototype.cacheInvalidateWhen = function cacheInvalidateWhen<T>(
     this: Mono<T>,
-    _trigger: (value: T) => PublisherInput<unknown>,
-    _onInvalidate?: (value: T) => void
+    trigger: (value: T) => PublisherInput<unknown>,
+    onInvalidate?: (value: T) => void
 ): Mono<T> {
-    return this.cache();
+    return sharedMono(this, {kind: "trigger", trigger, onInvalidate});
 };
 
 Mono.prototype.cancelOn = function cancelOn<T>(this: Mono<T>, scheduler: Scheduler): Mono<T> {
@@ -299,7 +448,7 @@ Mono.prototype.mapNotNull = function mapNotNull<T, R>(
     this: Mono<T>,
     mapper: (value: T) => R | null | undefined
 ): Mono<R> {
-    return new Mono((signal, context) => (Flux.prototype.mapNotNull.call(this, mapper) as Flux<R>).iterate(signal, context));
+    return fuseMono(this, "mapNotNull", mapper);
 };
 
 Mono.prototype.metrics = function metrics<T>(this: Mono<T>): Mono<T> {
@@ -369,7 +518,7 @@ Mono.prototype.retryWhen = function retryWhen<T>(
 };
 
 Mono.prototype.share = function share<T>(this: Mono<T>): Mono<T> {
-    return this;
+    return sharedMono(this, {kind: "share"});
 };
 
 Mono.prototype.singleOptional = function singleOptional<T>(this: Mono<T>): Mono<T | undefined> {

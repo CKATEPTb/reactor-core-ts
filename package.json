@@ -1,6 +1,6 @@
 {
   "name": "reactor-core-ts",
-  "version": "3.2.4",
+  "version": "3.3.0",
   "description": "Browser-first TypeScript implementation inspired by Project Reactor Core.",
   "license": "LGPL-3.0-only",
   "author": "CKATEPTb",
@@ -106,6 +106,8 @@
     "access": "public"
   },
   "scripts": {
+    "benchmark": "node --expose-gc scripts/benchmark-pipelines.mjs",
+    "benchmark:browser": "node scripts/benchmark-browser.mjs",
     "build": "node scripts/clean-dist.mjs && vite build && tsc -p tsconfig.build.json --emitDeclarationOnly && node scripts/rewrite-dist-aliases.mjs && node scripts/check-browser-package.mjs",
     "test": "tsc -p tsconfig.json && npm run build && vitest run && node scripts/java-oracle-matrix.mjs && node scripts/check-api-parity.mjs --fail && npm pack --dry-run --json",
     "generate-fixtures": "npm run build && node scripts/java-oracle-matrix.mjs --refresh"

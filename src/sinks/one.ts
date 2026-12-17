@@ -1,169 +1,84 @@
 /**
  * @packageDocumentation
- * Sink specifications and default browser-oriented sink implementations.
+ * Single-result sinks sharing the demand and cancellation path of replay sinks.
  */
-import {AsyncQueue} from "@/internal/async-queue.js";
+import type {Context} from "@/context/context.js";
+import type {AnyIterable} from "@/internal/iterable.js";
+import type {Flux} from "@/publisher/flux.js";
 import {Mono} from "@/publisher/mono.js";
-import {SignalType} from "@/signal/signal-type.js";
-import {
-    addSinkSubscriber,
-    clearSinkSubscribers,
-    removeSinkSubscriber,
-    sinkSubscriberCount,
-    type SinkSubscribers
-} from "@/sinks/subscribers.js";
+import {DefaultManySink} from "@/sinks/many.js";
 import {type EmitFailureHandler, EmitFailureHandlers, emitOrThrow, EmitResult, type OneSink} from "@/sinks/types.js";
+import {SignalType} from "@/signal/signal-type.js";
+import type {Subscriber} from "@/subscription/subscriber.js";
 
-/** Terminal or pending state held by a one-valued sink. */
-type OneState = "pending" | "empty" | "value" | "error";
-
-/** Default replaying implementation for `Sinks.one()` and `Sinks.empty()`. */
+/** Default replaying implementation for Sinks.one() and Sinks.empty(). */
 export class DefaultOneSink<T> implements OneSink<T> {
-    /** Current terminal or pending state of the sink. */
-    private state: OneState = "pending";
-    /** Stored value replayed to late subscribers after successful termination. */
-    private value: T | undefined;
-    /** Stored error replayed to late subscribers after failed termination. */
-    private errorValue: unknown;
-    /** Active subscriber queues waiting for the terminal result, created only when needed. */
-    private subscribers: SinkSubscribers<T> | undefined;
+    /** One accepted value immediately terminates the underlying publisher. */
+    private readonly sink = new DefaultManySink<T>({mode: "replay", replayLimit: 1});
 
     /** Returns the Mono view of this sink. */
     public asMono(): Mono<T> {
-        return new Mono(signal => {
-            const queue = new AsyncQueue<T>(signal);
-            this.replay(queue);
-            if (this.state === "pending") {
-                this.addSubscriber(queue, signal);
-            }
-            return queue;
-        });
+        return new SinkMono(this.sink.asFlux());
     }
 
     /** Attempts to emit a value and complete this sink. */
     public tryEmitValue(value: T): EmitResult {
-        if (this.state !== "pending") {
-            return EmitResult.FAIL_TERMINATED;
-        }
-        this.state = "value";
-        this.value = value;
-        const subscribers = this.subscribers;
-        if (subscribers instanceof Set) {
-            for (const subscriber of subscribers) {
-                subscriber.push(value);
-                subscriber.complete();
-            }
-        } else if (subscribers) {
-            subscribers.push(value);
-            subscribers.complete();
-        }
-        this.clearSubscribers();
-        return EmitResult.OK;
+        if (value === null) return this.tryEmitEmpty();
+        const result = this.sink.tryEmitNext(value);
+        if (result === EmitResult.OK) this.sink.tryEmitComplete();
+        return result;
     }
 
     /** Attempts to complete this sink without a value. */
     public tryEmitEmpty(): EmitResult {
-        if (this.state !== "pending") {
-            return EmitResult.FAIL_TERMINATED;
-        }
-        this.state = "empty";
-        const subscribers = this.subscribers;
-        if (subscribers instanceof Set) {
-            for (const subscriber of subscribers) {
-                subscriber.complete();
-            }
-        } else if (subscribers) {
-            subscribers.complete();
-        }
-        this.clearSubscribers();
-        return EmitResult.OK;
+        return this.sink.tryEmitComplete();
     }
 
     /** Attempts to fail this sink. */
     public tryEmitError(error: unknown): EmitResult {
-        if (this.state !== "pending") {
-            return EmitResult.FAIL_TERMINATED;
-        }
-        this.state = "error";
-        this.errorValue = error;
-        const subscribers = this.subscribers;
-        if (subscribers instanceof Set) {
-            for (const subscriber of subscribers) {
-                subscriber.error(error);
-            }
-        } else if (subscribers) {
-            subscribers.error(error);
-        }
-        this.clearSubscribers();
-        return EmitResult.OK;
+        return this.sink.tryEmitError(error);
     }
 
-    /** Emits a value or delegates failure handling to the provided handler. */
+    /** Emits one value; later terminal signals are ignored. */
     public emitValue(value: T, handler: EmitFailureHandler = EmitFailureHandlers.FAIL_FAST): void {
-        const result = this.tryEmitValue(value);
-        if (result !== EmitResult.FAIL_TERMINATED) {
-            emitOrThrow(SignalType.NEXT, () => result, handler);
-        }
+        emitOrThrow(SignalType.NEXT, () => this.tryEmitValue(value), handler);
     }
 
     /** Completes this sink or delegates failure handling to the provided handler. */
     public emitEmpty(handler: EmitFailureHandler = EmitFailureHandlers.FAIL_FAST): void {
-        const result = this.tryEmitEmpty();
-        if (result !== EmitResult.FAIL_TERMINATED) {
-            emitOrThrow(SignalType.COMPLETE, () => result, handler);
-        }
+        this.sink.emitComplete(handler);
     }
 
     /** Fails this sink or delegates failure handling to the provided handler. */
     public emitError(error: unknown, handler: EmitFailureHandler = EmitFailureHandlers.FAIL_FAST): void {
-        const result = this.tryEmitError(error);
-        if (result !== EmitResult.FAIL_TERMINATED) {
-            emitOrThrow(SignalType.ERROR, () => result, handler, error);
-        }
+        this.sink.emitError(error, handler);
     }
 
     /** Returns the current number of active subscribers. */
     public currentSubscriberCount(): number {
-        return sinkSubscriberCount(this.subscribers);
+        return this.sink.currentSubscriberCount();
     }
 
     /** Handles an emission failure and returns false to fail fast by default. */
     public onEmitFailure(_signalType: SignalType, _emitResult: EmitResult): boolean {
         return false;
     }
+}
 
-    /** Adds a subscriber queue and removes it again when its subscription is cancelled. */
-    private addSubscriber(queue: AsyncQueue<T>, signal: AbortSignal): void {
-        this.subscribers = addSinkSubscriber(this.subscribers, queue);
-        signal.addEventListener("abort", () => this.removeSubscriber(queue), {once: true});
+/** Preserves request and cancellation on a source already guaranteed to emit at most one value. */
+class SinkMono<T> extends Mono<T> {
+    /** Binds a single-result replay source. */
+    public constructor(private readonly source: Flux<T>) {
+        super((signal, context) => source.iterate(signal, context));
     }
 
-    /** Removes a subscriber queue and releases the set when it becomes empty. */
-    private removeSubscriber(queue: AsyncQueue<T>): void {
-        this.subscribers = removeSinkSubscriber(this.subscribers, queue);
+    /** Also forwards return() before the first iterator pull. */
+    public override iterate(signal: AbortSignal, context?: Context): AnyIterable<T> {
+        return this.source.iterate(signal, context);
     }
 
-    /** Clears and releases all active subscriber queues. */
-    private clearSubscribers(): void {
-        clearSinkSubscribers(this.subscribers);
-        this.subscribers = undefined;
-    }
-
-    /** Replays the current state into a newly subscribed queue. */
-    private replay(queue: AsyncQueue<T>): void {
-        switch (this.state) {
-            case "value":
-                queue.push(this.value as T);
-                queue.complete();
-                break;
-            case "empty":
-                queue.complete();
-                break;
-            case "error":
-                queue.error(this.errorValue);
-                break;
-            case "pending":
-                break;
-        }
+    /** Subscribes without a generator, promise, or extra cancellation listener. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        this.source.subscribe(subscriber);
     }
 }

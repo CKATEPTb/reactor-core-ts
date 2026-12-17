@@ -5,11 +5,20 @@
 import {Context} from "@/context/context.js";
 import {ContextView} from "@/context/context-view.js";
 import {UNBOUNDED_DEMAND} from "@/core/demand.js";
+import type {Disposable} from "@/core/types.js";
 import {Flux} from "@/publisher/flux.js";
-import {collectPublisher, drainPublisher} from "@/internal/publisher-terminal.js";
+import {EMPTY_ITERABLE} from "@/internal/iterable.js";
+import {withDiscard} from "@/internal/discard.js";
+import {consumePublisher, drainPublisher} from "@/internal/publisher-terminal.js";
 import {scheduleDelay} from "@/publisher/helpers.js";
 import {liftOneToOne, subscriberContext} from "@/publisher/operators/lift.js";
+import {shareFlux} from "@/publisher/operators/share.js";
+import {detachFlux} from "@/publisher/operators/detach.js";
+import {CONTINUE_ON_ERROR} from "@/publisher/operators/fusion.js";
+import {limitRateFlux} from "@/publisher/operators/limit-rate.js";
+import {applyBackpressure, bufferPolicy, type BufferOverflowStrategy} from "@/publisher/operators/backpressure.js";
 import type {PublisherInput} from "@/publisher/types.js";
+import {toMillis} from "@/schedulers/duration.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
 import {Signal} from "@/signal/signal.js";
@@ -36,7 +45,7 @@ export interface FluxTapListener<T> {
 declare module "@/publisher/flux.js" {
     /** Lifecycle, context and browser backpressure compatibility operators added to Flux. */
     interface Flux<T> {
-        /** Replays the collected source values to later subscribers. */
+        /** Shares a live subscription and replays values and the terminal signal until their individual TTLs expire. */
         cache(ttl?: DurationInput, scheduler?: Scheduler): Flux<T>;
 
         /** Schedules cancellation on the provided scheduler when supported by the source. */
@@ -69,7 +78,7 @@ declare module "@/publisher/flux.js" {
         /** Invokes a callback when the subscription is cancelled. */
         doOnCancel(callback: () => void): Flux<T>;
 
-        /** Registers a discard hook. Browser implementation keeps values unchanged. */
+        /** Runs typed cleanup for values discarded by supported upstream operators. */
         doOnDiscard<R>(type: new (...args: never[]) => R, callback: (value: R) => void): Flux<T>;
 
         /** Invokes a callback for every materialized source signal. */
@@ -84,7 +93,7 @@ declare module "@/publisher/flux.js" {
         /** Invokes a callback before successful or failed termination. */
         doOnTerminate(callback: () => void): Flux<T>;
 
-        /** Keeps request batching metadata. Browser async iteration returns this source unchanged. */
+        /** Prefetches highTide values and replenishes after lowTide deliveries, defaulting to 75%. */
         limitRate(highTide: number, lowTide?: number): Flux<T>;
 
         /** Limits the total number of requested values. */
@@ -99,28 +108,34 @@ declare module "@/publisher/flux.js" {
         /** Keeps a human-readable sequence name. Browser implementation returns this source unchanged. */
         name(name: string): Flux<T>;
 
-        /** Buffers on backpressure. Browser async iteration already buffers by pull demand. */
-        onBackpressureBuffer(...args: unknown[]): Flux<T>;
+        /** Buffers excess values, delaying overflow errors until the backlog is consumed. */
+        onBackpressureBuffer(maxSize?: number, strategy?: BufferOverflowStrategy): Flux<T>;
 
-        /** Drops on backpressure. Browser async iteration keeps pull demand and returns this source unchanged. */
+        /** Reports each overflow to the callback with the discarded value. */
+        onBackpressureBuffer(maxSize: number, onOverflow: (value: T) => void, strategy?: BufferOverflowStrategy): Flux<T>;
+
+        /** Evicts older values on overflow or expiry and reports each eviction. */
+        onBackpressureBuffer(ttl: DurationInput, maxSize: number, onEviction: (value: T) => void, scheduler?: Scheduler): Flux<T>;
+
+        /** Drops each item received without downstream demand and optionally reports it. */
         onBackpressureDrop(callback?: (value: T) => void): Flux<T>;
 
-        /** Fails on backpressure. Browser async iteration keeps pull demand and returns this source unchanged. */
+        /** Fails on the first item received without downstream demand. */
         onBackpressureError(): Flux<T>;
 
-        /** Keeps only the latest value on backpressure. Browser async iteration returns this source unchanged. */
+        /** Retains only the last item received without downstream demand. */
         onBackpressureLatest(): Flux<T>;
 
         /** Completes instead of failing when the optional predicate accepts the error. */
         onErrorComplete(predicate?: (error: unknown) => boolean): Flux<T>;
 
-        /** Continues with completion after invoking an error continuation callback. */
+        /** Drops a failing input and continues in compatible upstream operators. */
         onErrorContinue(callback: (error: unknown, value: T | undefined) => void): Flux<T>;
 
         /** Stops error continuation mode. Browser implementation returns this source unchanged. */
         onErrorStop(): Flux<T>;
 
-        /** Drops terminal-reference retention hints. Browser implementation returns this source unchanged. */
+        /** Detaches both ends of a subscription on cancellation or termination. */
         onTerminateDetach(): Flux<T>;
 
         /** Transforms a shared source or returns a shared source view. */
@@ -129,8 +144,10 @@ declare module "@/publisher/flux.js" {
         /** Returns a Mono with the next value from this source. */
         publishNext(): import("@/publisher/mono.js").Mono<T>;
 
-        /** Returns a replaying view of this source. */
-        replay(...args: unknown[]): Flux<T>;
+        /** Auto-connects at the first subscription and bounds history by count and optional age. */
+        replay(history?: number, ttl?: DurationInput, scheduler?: Scheduler): Flux<T>;
+        /** Auto-connects with an age limit and a scheduler for expiry. */
+        replay(ttl: Exclude<DurationInput, number>, scheduler?: Scheduler): Flux<T>;
 
         /** Returns a shared browser view of this source. */
         share(): Flux<T>;
@@ -149,30 +166,147 @@ declare module "@/publisher/flux.js" {
     }
 }
 
-Flux.prototype.cache = function cache<T>(this: Flux<T>, _ttl?: DurationInput, _scheduler?: Scheduler): Flux<T> {
-    const source = this;
-    let values: T[] | undefined;
-    let failure: unknown;
-    let loaded: Promise<void> | undefined;
-    return new Flux(async function* (signal, context) {
-        loaded ??= collectPublisher<T>(source, signal, context).then(
-            nextValues => {
-                values = nextValues;
-            },
-            error => {
-                failure = error;
-            }
-        );
-        await loaded;
-        if (failure !== undefined) {
-            throw failure;
-        }
-        yield* values ?? [];
-    });
+/** A packed replay batch. Values expiring together share one link and one timestamp. */
+type CacheEntry<T> = {values: T[]; next?: CacheEntry<T>; expiresAt?: number};
+
+/** A single source subscription with one replay cursor per reader, including slow readers. */
+type CacheHistory<T> = {
+    head: CacheEntry<T>;
+    tail: CacheEntry<T>;
+    size: number;
+    waiters: Set<() => void>;
+    terminal?: Signal<T>;
+    terminalExpiresAt?: number;
+    timer: Disposable | undefined;
 };
 
-Flux.prototype.cancelOn = function cancelOn<T>(this: Flux<T>, _scheduler: Scheduler): Flux<T> {
-    return this;
+/** Reads the current history and waits only at its live tail. Cancelling detaches just this reader. */
+function readCache<T>(history: CacheHistory<T>, signal: AbortSignal): AsyncIterable<T> {
+    let cursor = history.head;
+    let index = 0;
+    return (async function* () {
+        while (!signal.aborted) {
+            if (index < cursor.values.length) {
+                yield cursor.values[index++] as T;
+            } else if (cursor.next) {
+                cursor = cursor.next;
+                index = 0;
+            } else if (history.terminal) {
+                if (history.terminal.isOnError()) {
+                    throw history.terminal.error;
+                }
+                return;
+            } else {
+                await new Promise<void>(resolve => {
+                    const wake = () => {
+                        signal.removeEventListener("abort", wake);
+                        history.waiters.delete(wake);
+                        resolve();
+                    };
+                    history.waiters.add(wake);
+                    signal.addEventListener("abort", wake, {once: true});
+                });
+            }
+        }
+    })();
+}
+
+Flux.prototype.cache = function cache<T>(this: Flux<T>, ttl?: DurationInput, scheduler = Schedulers.timeout()): Flux<T> {
+    return cachedFlux(this, Infinity, ttl, scheduler);
+};
+
+/** Shares replay history. A late subscriber starts at the retained head, active readers keep their own cursor. */
+function cachedFlux<T>(source: Flux<T>, limit: number, ttl?: DurationInput, scheduler = Schedulers.timeout()): Flux<T> {
+    const lifetime = ttl === undefined ? Infinity : toMillis(ttl);
+    let current: CacheHistory<T> | undefined;
+
+    // Drop the cache's oldest references promptly even when the source becomes idle.
+    const expire = (history: CacheHistory<T>, now: number) => {
+        while (history.head.expiresAt !== undefined && history.head.expiresAt <= now) {
+            if (!history.head.next) {
+                history.tail = history.head.next = {values: []};
+                // Idle readers already at the tail can release their expired batch now.
+                for (const wake of history.waiters) wake();
+            }
+            history.size -= history.head.values.length;
+            history.head = history.head.next;
+        }
+        if (history.terminalExpiresAt !== undefined && history.terminalExpiresAt <= now && current === history) {
+            current = undefined;
+            history.timer?.dispose();
+            history.timer = undefined;
+        }
+    };
+    const scheduleExpiry = (history: CacheHistory<T>, now: number) => {
+        const deadline = history.head.expiresAt ?? history.terminalExpiresAt;
+        if (history.timer || deadline === undefined || current !== history) {
+            return;
+        }
+        history.timer = scheduler.schedule(() => {
+            history.timer = undefined;
+            const time = scheduler.now();
+            expire(history, time);
+            scheduleExpiry(history, time);
+        }, Math.min(deadline - now, 2_147_483_647));
+    };
+    return new Flux((signal, context) => {
+        if (signal.aborted) {
+            return EMPTY_ITERABLE;
+        }
+        if (current && Number.isFinite(lifetime)) {
+            // Browser timers may be throttled while a tab is hidden.
+            expire(current, scheduler.now());
+        }
+        if (current) {
+            return readCache(current, signal);
+        }
+        const head: CacheEntry<T> = {values: []};
+        const history: CacheHistory<T> = {head, tail: head, size: 0, waiters: new Set(), timer: undefined};
+        current = history;
+        const reader = readCache(history, signal);
+        const finish = (terminal: Signal<T>) => {
+            history.terminal = terminal;
+            if (Number.isFinite(lifetime)) {
+                const now = scheduler.now();
+                history.terminalExpiresAt = now + lifetime;
+                expire(history, now);
+                scheduleExpiry(history, now);
+            }
+            for (const wake of history.waiters) wake();
+        };
+        // A cache stays connected when any individual reader cancels.
+        void consumePublisher<T, void>(source, new AbortController().signal, context, UNBOUNDED_DEMAND, {
+            onNext: value => {
+                const timed = Number.isFinite(lifetime);
+                const now = timed ? scheduler.now() : 0;
+                const deadline = now + lifetime;
+                // Bounded histories use individual links. Advancing the head must not
+                // erase a value that an already attached slow reader has yet to pull.
+                if (history.tail.values.length && (limit !== Infinity || history.tail.expiresAt !== deadline)) {
+                    history.tail = history.tail.next = {values: []};
+                }
+                history.tail.expiresAt = deadline;
+                history.tail.values.push(value);
+                if (++history.size > limit) {
+                    if (!history.head.next) history.tail = history.head.next = {values: []};
+                    history.head = history.head.next;
+                    history.size--;
+                }
+                if (timed) {
+                    expire(history, now);
+                    scheduleExpiry(history, now);
+                }
+                for (const wake of history.waiters) wake();
+                return false;
+            },
+            result: () => undefined
+        }).then(() => finish(Signal.complete()), error => finish(Signal.error(error)));
+        return reader;
+    });
+}
+
+Flux.prototype.cancelOn = function cancelOn<T>(this: Flux<T>, scheduler: Scheduler): Flux<T> {
+    return detachFlux(this, scheduler);
 };
 
 Flux.prototype.checkpoint = function checkpoint<T>(
@@ -315,10 +449,10 @@ Flux.prototype.doOnCancel = function doOnCancel<T>(this: Flux<T>, callback: () =
 
 Flux.prototype.doOnDiscard = function doOnDiscard<T, R>(
     this: Flux<T>,
-    _type: new (...args: never[]) => R,
-    _callback: (value: R) => void
+    type: new (...args: never[]) => R,
+    callback: (value: R) => void
 ): Flux<T> {
-    return this;
+    return this.contextWrite(context => withDiscard(context, type, callback));
 };
 
 Flux.prototype.doOnEach = function doOnEach<T>(this: Flux<T>, callback: (signal: Signal<T>) => void): Flux<T> {
@@ -405,8 +539,8 @@ Flux.prototype.doOnTerminate = function doOnTerminate<T>(this: Flux<T>, callback
     );
 };
 
-Flux.prototype.limitRate = function limitRate<T>(this: Flux<T>, _highTide: number, _lowTide?: number): Flux<T> {
-    return this;
+Flux.prototype.limitRate = function limitRate<T>(this: Flux<T>, highTide: number, lowTide?: number): Flux<T> {
+    return limitRateFlux(this, highTide, lowTide);
 };
 
 Flux.prototype.limitRequest = function limitRequest<T>(this: Flux<T>, n: number): Flux<T> {
@@ -425,23 +559,23 @@ Flux.prototype.name = function name<T>(this: Flux<T>, _name: string): Flux<T> {
     return this;
 };
 
-Flux.prototype.onBackpressureBuffer = function onBackpressureBuffer<T>(this: Flux<T>, ..._args: unknown[]): Flux<T> {
-    return this;
+Flux.prototype.onBackpressureBuffer = function onBackpressureBuffer<T>(this: Flux<T>, ...args: unknown[]): Flux<T> {
+    return applyBackpressure(this, bufferPolicy<T>(args));
 };
 
 Flux.prototype.onBackpressureDrop = function onBackpressureDrop<T>(
     this: Flux<T>,
-    _callback?: (value: T) => void
+    callback?: (value: T) => void
 ): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 0, strategy: "DROP_LATEST", callback, delayError: false});
 };
 
 Flux.prototype.onBackpressureError = function onBackpressureError<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 0, strategy: "ERROR", delayError: false});
 };
 
 Flux.prototype.onBackpressureLatest = function onBackpressureLatest<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return applyBackpressure(this, {capacity: 1, strategy: "DROP_OLDEST", delayError: false});
 };
 
 Flux.prototype.onErrorComplete = function onErrorComplete<T>(
@@ -466,18 +600,15 @@ Flux.prototype.onErrorContinue = function onErrorContinue<T>(
     this: Flux<T>,
     callback: (error: unknown, value: T | undefined) => void
 ): Flux<T> {
-    return this.onErrorResume(error => {
-        callback(error, undefined);
-        return Flux.empty<T>();
-    });
+    return this.contextWrite(context => context.put(CONTINUE_ON_ERROR, callback));
 };
 
 Flux.prototype.onErrorStop = function onErrorStop<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return this.contextWrite(context => context.delete(CONTINUE_ON_ERROR));
 };
 
 Flux.prototype.onTerminateDetach = function onTerminateDetach<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return detachFlux(this);
 };
 
 Flux.prototype.publish = function publish<T, R = T>(
@@ -488,19 +619,25 @@ Flux.prototype.publish = function publish<T, R = T>(
 };
 
 Flux.prototype.publishNext = function publishNext<T>(this: Flux<T>) {
-    return this.next();
+    return this.shareNext();
 };
 
-Flux.prototype.replay = function replay<T>(this: Flux<T>, ..._args: unknown[]): Flux<T> {
-    return this.cache();
+Flux.prototype.replay = function replay<T>(
+    this: Flux<T>, history?: number | DurationInput, ttl?: DurationInput | Scheduler, scheduler?: Scheduler
+): Flux<T> {
+    if (typeof history === "object") return cachedFlux(this, Infinity, history, ttl as Scheduler | undefined);
+    if (history !== undefined && (!Number.isSafeInteger(history) || history < 0)) {
+        throw new RangeError("replay history must be a non-negative integer");
+    }
+    return cachedFlux(this, history ?? Infinity, ttl as DurationInput | undefined, scheduler);
 };
 
 Flux.prototype.share = function share<T>(this: Flux<T>): Flux<T> {
-    return this;
+    return shareFlux(this);
 };
 
 Flux.prototype.shareNext = function shareNext<T>(this: Flux<T>) {
-    return this.next();
+    return this.next().share();
 };
 
 Flux.prototype.tag = function tag<T>(this: Flux<T>, _key: string, _value: string): Flux<T> {

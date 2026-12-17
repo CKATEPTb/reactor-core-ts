@@ -25,7 +25,7 @@ export interface TerminalCollector<T, R> {
  */
 export function consumePublisher<T, R>(
     publisher: Publisher<T>,
-    signal: AbortSignal,
+    signal: AbortSignal | undefined,
     context: Context,
     request: number,
     collector: TerminalCollector<T, R>
@@ -35,13 +35,12 @@ export function consumePublisher<T, R>(
         let subscribed = false;
         let terminated = false;
 
-        const cleanup = () => signal.removeEventListener("abort", onAbort);
         const terminate = (): boolean => {
             if (terminated) {
                 return false;
             }
             terminated = true;
-            cleanup();
+            signal?.removeEventListener("abort", onAbort);
             return true;
         };
         const cancelUpstream = () => {
@@ -77,11 +76,11 @@ export function consumePublisher<T, R>(
             fail(new CancelledError(), true);
         }
 
-        if (signal.aborted) {
+        if (signal?.aborted) {
             reject(new CancelledError());
             return;
         }
-        signal.addEventListener("abort", onAbort, {once: true});
+        signal?.addEventListener("abort", onAbort, {once: true});
 
         const subscriber: CoreSubscriber<T> & IterationDemandAware = {
             /** Propagates the configured terminal batch through nested iterable operators. */
@@ -138,7 +137,7 @@ export function consumePublisher<T, R>(
 }
 
 /** Collects every Publisher value with one unbounded upstream request. */
-export function collectPublisher<T>(publisher: Publisher<T>, signal: AbortSignal, context: Context): Promise<T[]> {
+export function collectPublisher<T>(publisher: Publisher<T>, signal: AbortSignal | undefined, context: Context): Promise<T[]> {
     const values: T[] = [];
     return consumePublisher<T, T[]>(publisher, signal, context, UNBOUNDED_DEMAND, {
         /** Appends one source value to the result array. */
@@ -153,7 +152,7 @@ export function collectPublisher<T>(publisher: Publisher<T>, signal: AbortSignal
 /** Returns the last Publisher value after consuming it with unbounded demand. */
 export function lastPublisherValue<T>(
     publisher: Publisher<T>,
-    signal: AbortSignal,
+    signal: AbortSignal | undefined,
     context: Context
 ): Promise<T | undefined> {
     let last: T | undefined;
