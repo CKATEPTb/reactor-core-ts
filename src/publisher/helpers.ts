@@ -3,6 +3,7 @@
  * Flux, Mono and operator implementation modules.
  */
 import type {Disposable} from "@/core/types.js";
+import {normalizeRequest} from "@/core/demand.js";
 import {raceWithAbort} from "@/internal/abort.js";
 import {toMillis} from "@/schedulers/duration.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
@@ -11,6 +12,41 @@ import type {Subscriber} from "@/subscription/subscriber.js";
 
 /** Sentinel returned when an iterator race observes a timeout first. */
 export const TIMEOUT = Symbol("timeout");
+
+/** Evaluates one error supplier per attempt, preserving even thrown non-Error values. */
+export function sourceFailure(error: unknown): unknown {
+    try {
+        return typeof error === "function" ? error() : error;
+    } catch (failure) {
+        return failure;
+    }
+}
+
+/** A known failure needs a handshake, but never waits for a request for data. */
+export function subscribeFailure(subscriber: Subscriber<never>, error: unknown): void {
+    let active: Subscriber<never> | undefined = subscriber;
+    subscriber.onSubscribe({
+        /** Valid demand cannot change an error-only source. */
+        request(n) {
+            if (!active) return;
+            try {
+                normalizeRequest(n);
+            } catch (failure) {
+                const actual = active;
+                active = undefined;
+                actual.onError(failure);
+            }
+        },
+        /** Allows onSubscribe to decline the terminal signal. */
+        cancel() {
+            active = undefined;
+        }
+    });
+    if (active) {
+        active = undefined;
+        subscriber.onError(sourceFailure(error));
+    }
+}
 
 /** Returns the input value unchanged. */
 export function identity<T>(value: T): T {

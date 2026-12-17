@@ -11,7 +11,8 @@ import {AsyncQueue} from "@/internal/async-queue.js";
 import {closeAsyncIterator, EMPTY_ITERABLE, isAsyncIterable, neverIterable, toAsyncIterator} from "@/internal/iterable.js";
 import {drainPublisher} from "@/internal/publisher-terminal.js";
 import {Flux} from "@/publisher/flux.js";
-import {addCancelCallback, type CancelCallbacks, runCancelCallbacks, scheduleDelay} from "@/publisher/helpers.js";
+import {addCancelCallback, type CancelCallbacks, runCancelCallbacks, scheduleDelay, sourceFailure, subscribeFailure} from "@/publisher/helpers.js";
+import type {Subscriber} from "@/subscription/subscriber.js";
 import type {MonoSinkCallback, PublisherInput, SourceFactory} from "@/publisher/types.js";
 import {Schedulers} from "@/schedulers/schedulers.js";
 import type {DurationInput, Scheduler} from "@/schedulers/types.js";
@@ -22,6 +23,9 @@ export class Mono<T> extends Flux<T> {
     public constructor(sourceFactory: SourceFactory<T>) {
         super((signal, context) => {
             const source = sourceFactory(signal, context);
+            if (source === EMPTY_ITERABLE) {
+                return EMPTY_ITERABLE;
+            }
             if (!isAsyncIterable<T>(source)) {
                 return (function* () {
                     if (signal.aborted) {
@@ -72,9 +76,7 @@ export class Mono<T> extends Flux<T> {
 
     /** Creates a Mono that terminates with the provided error. */
     public static override error<T = never>(error: unknown | (() => unknown)): Mono<T> {
-        return new Mono(async function* () {
-            throw typeof error === "function" ? (error as () => unknown)() : error;
-        });
+        return new FailedMono<T>(error);
     }
 
     /** Defers Mono source creation until subscription time. */
@@ -443,6 +445,19 @@ export class Mono<T> extends Flux<T> {
     /** Resolves to the Mono value, or undefined when empty. */
     public async block(): Promise<T | undefined> {
         return this.toPromise();
+    }
+}
+
+/** Error-only Mono whose terminal signal does not depend on downstream demand. */
+class FailedMono<T> extends Mono<T> {
+    /** Defers the error for explicit async iteration. */
+    public constructor(private readonly failure: unknown) {
+        super(async function* () { throw sourceFailure(failure); });
+    }
+
+    /** Sends onSubscribe before onError even if no credit is granted. */
+    protected override subscribeActual(subscriber: Subscriber<T>): void {
+        subscribeFailure(subscriber, this.failure);
     }
 }
 

@@ -1,10 +1,10 @@
 /**
  * @packageDocumentation
- * Reactive Streams subscription and subscriber contracts.
+ * Demand-aware consumption of synchronous and asynchronous iterable sources.
  */
 import {addCap, normalizeRequest, UNBOUNDED_DEMAND} from "@/core/demand.js";
 import type {Context} from "@/context/context.js";
-import {doneResult, isAsyncIterable, resolvedDoneResult} from "@/internal/iterable.js";
+import {closeAsyncIterator, EMPTY_ITERABLE, isAsyncIterable} from "@/internal/iterable.js";
 import {applyIterationDemandHint, markUnboundedIteration} from "@/internal/iteration-demand.js";
 import {scheduleMicrotask} from "@/internal/microtask.js";
 import type {Flux} from "@/publisher/flux.js";
@@ -13,53 +13,49 @@ import type {Subscription} from "@/subscription/subscription.js";
 
 /** Subscription implementation that drains a Flux only when demand is requested. */
 export class IterableSubscription<T> implements Subscription {
-    /** Abort controller used to cancel the active source iterator. */
-    private readonly controller = new AbortController();
-    /** Lazily created async iterator over the backing Flux. */
+    /** Controller released on cancellation or termination along with its signal listeners. */
+    private controller: AbortController | undefined = new AbortController();
+    /** Iterator owned while an asynchronous source is active. */
     private asyncIterator: AsyncIterator<T> | undefined;
-    /** Lazily created synchronous iterator over the backing Flux. */
+    /** Iterator owned while a synchronous source is active. */
     private syncIterator: Iterator<T> | undefined;
-    /** Tracks whether the source iterator has been assembled. */
-    private started = false;
     /** Stores a synchronous source assembly failure until it can be signalled. */
     private startFailure: unknown;
-    /** Tracks whether source assembly failed synchronously. */
+    /** Tracks whether source assembly failed, even if it threw undefined. */
     private hasStartFailure = false;
-    /** Prefetched async result used to detect completion with zero demand. */
-    private pendingAsyncNext: Promise<IteratorResult<T>> | undefined;
-    /** Prefetched sync result used to detect completion with zero demand. */
-    private pendingSyncNext: IteratorResult<T> | undefined;
+    /** At most one value prefetched when checking for completion after exact demand. */
+    private pending: IteratorResult<T> | undefined;
     /** Outstanding downstream demand. */
     private requested = 0;
-    /** Guards against concurrent drain loops. */
+    /** Guards both delivery and lookahead against reentrant requests. */
     private draining = false;
-    /** Tracks downstream cancellation. */
-    private cancelled = false;
-    /** Tracks terminal completion or failure delivery. */
-    private terminated = false;
-    /** Source Flux drained by this subscription. */
-    private readonly flux: Flux<T>;
-    /** Downstream subscriber receiving signals. */
-    private readonly subscriber: Subscriber<T>;
-    /** Context used for the source iteration. */
-    private readonly context: Context;
+    /** Source factory owner, needed only during assembly. */
+    private flux: Flux<T> | undefined;
+    /** Cleared before delivering a terminal signal or cancelling upstream. */
+    private subscriber: Subscriber<T> | undefined;
+    /** Context needed only during assembly. */
+    private context: Context | undefined;
 
     /** Creates a subscription for the provided Flux and subscriber. */
     public constructor(flux: Flux<T>, subscriber: Subscriber<T>, context: Context) {
         this.flux = flux;
         this.subscriber = subscriber;
         this.context = context;
-        applyIterationDemandHint(this.controller.signal, subscriber);
+        applyIterationDemandHint(this.controller!.signal, subscriber);
     }
 
     /** Starts source assembly without pulling any values from it. */
     public start(): void {
-        if (this.started || this.cancelled || this.terminated) {
+        if (!this.flux || !this.controller) {
             return;
         }
-        this.started = true;
+        const flux = this.flux;
+        this.flux = undefined;
         try {
-            const source = this.flux.iterate(this.controller.signal, this.context);
+            const source = flux.iterate(this.controller.signal, this.context);
+            if (source === EMPTY_ITERABLE) {
+                return;
+            }
             if (isAsyncIterable<T>(source)) {
                 this.asyncIterator = source[Symbol.asyncIterator]();
             } else {
@@ -68,216 +64,184 @@ export class IterableSubscription<T> implements Subscription {
         } catch (error) {
             this.startFailure = error;
             this.hasStartFailure = true;
+        } finally {
+            this.context = undefined;
         }
     }
 
-    /** Delivers a synchronous source assembly failure after `onSubscribe`. */
-    public deliverStartFailure(): void {
-        if (!this.hasStartFailure || this.cancelled || this.terminated) {
+    /** Delivers known empty and failed sources after onSubscribe, even without demand. */
+    public deliverStartSignal(): void {
+        if (!this.subscriber) {
             return;
         }
-        this.hasStartFailure = false;
-        this.terminated = true;
-        this.subscriber.onError(this.startFailure);
+        if (this.hasStartFailure) {
+            this.fail(this.startFailure);
+        } else if (!this.syncIterator && !this.asyncIterator && !this.flux) {
+            this.complete();
+        }
     }
 
-    /** Requests more values from the backing iterator. */
+    /** Requests more values without recursively entering an active drain. */
     public request(n: number): void {
-        if (this.cancelled || this.terminated) {
+        if (!this.subscriber) {
             return;
         }
         let request: number;
         try {
             request = normalizeRequest(n);
         } catch (error) {
+            const subscriber = this.subscriber;
             this.cancel();
-            this.subscriber.onError(error);
+            // An invalid request inside onNext must not nest a second signal inside it.
+            if (this.draining) {
+                scheduleMicrotask(() => subscriber.onError(error));
+            } else {
+                subscriber.onError(error);
+            }
             return;
         }
         if (request === UNBOUNDED_DEMAND) {
-            markUnboundedIteration(this.controller.signal);
+            markUnboundedIteration(this.controller!.signal);
         }
         this.requested = addCap(this.requested, request);
-        if (this.hasStartFailure) {
-            this.deliverStartFailure();
+        if (this.draining) {
             return;
         }
-        void this.drain();
+        if (this.flux) {
+            this.start();
+        }
+        if (this.syncIterator) {
+            this.drainSync(this.syncIterator);
+        } else if (this.asyncIterator) {
+            void this.drainAsync();
+        } else {
+            this.deliverStartSignal();
+        }
     }
 
     /** Cancels iteration and closes upstream resources. */
     public cancel(): void {
-        if (this.cancelled || this.terminated) {
-            return;
+        if (this.subscriber) {
+            this.release("cancel");
         }
-        this.cancelled = true;
-        this.controller.abort();
-        this.closeIterators();
     }
 
-    /** Drains the source while there is outstanding demand. */
-    private async drain(): Promise<void> {
-        if (this.draining) {
-            return;
-        }
+    /** Drains synchronous data and lookahead without allocating a promise per request. */
+    private drainSync(iterator: Iterator<T>): void {
         this.draining = true;
         try {
-            this.start();
-            if (this.hasStartFailure) {
-                this.deliverStartFailure();
-                return;
-            }
-            if (this.syncIterator) {
-                this.drainSync();
-                return;
-            }
-            while (!this.cancelled && !this.terminated && this.requested > 0) {
-                const result = await this.nextAsyncResult();
-                if (this.cancelled || this.terminated) {
-                    return;
-                }
-                if (this.deliverResult(result)) {
-                    return;
+            while (this.subscriber) {
+                const result = this.pending ?? iterator.next();
+                this.pending = undefined;
+                if (!this.accept(result)) {
+                    break;
                 }
             }
         } catch (error) {
-            if (!this.cancelled && !this.terminated) {
-                this.terminated = true;
-                this.subscriber.onError(error);
-            }
+            this.fail(error);
         } finally {
             this.draining = false;
-            if (!this.cancelled && !this.terminated && this.requested > 0) {
-                scheduleMicrotask(() => {
-                    void this.drain();
-                });
-            } else if (!this.cancelled && !this.terminated && this.requested === 0) {
-                this.lookAheadForTermination();
+            // A generator cannot be closed while its next() call is still running.
+            if (!this.subscriber && this.syncIterator) {
+                this.closeSyncIterator();
             }
         }
     }
 
-    /** Drains a synchronous source without per-item promise allocation. */
-    private drainSync(): void {
-        while (!this.cancelled && !this.terminated && this.requested > 0) {
-            const result = this.nextSyncResult();
-            if (this.cancelled || this.terminated) {
-                return;
+    /** Serializes asynchronous reads, including a single speculative terminal check. */
+    private async drainAsync(): Promise<void> {
+        this.draining = true;
+        try {
+            while (this.subscriber && this.asyncIterator) {
+                const result = await (this.pending ?? this.asyncIterator.next());
+                this.pending = undefined;
+                if (!this.accept(result)) {
+                    break;
+                }
             }
-            if (this.deliverResult(result)) {
-                return;
-            }
+        } catch (error) {
+            this.fail(error);
+        } finally {
+            this.draining = false;
         }
     }
 
-    /** Returns true after delivering a terminal result. */
-    private deliverResult(result: IteratorResult<T>): boolean {
+    /** Delivers an available signal or parks the next value until demand resumes. */
+    private accept(result: IteratorResult<T>): boolean {
+        const subscriber = this.subscriber;
+        if (!subscriber) {
+            return false;
+        }
         if (result.done) {
-            this.terminated = true;
-            this.subscriber.onComplete();
-            return true;
+            this.complete();
+            return false;
+        }
+        if (this.requested === 0) {
+            this.pending = result;
+            return false;
         }
         if (this.requested !== UNBOUNDED_DEMAND) {
             this.requested -= 1;
         }
         try {
-            this.subscriber.onNext(result.value);
+            subscriber.onNext(result.value);
         } catch (error) {
-            this.cancel();
-            this.subscriber.onError(error);
-            return true;
-        }
-        return false;
-    }
-
-    /** Returns the pending prefetched async result or asks the async iterator for the next item. */
-    private nextAsyncResult(): Promise<IteratorResult<T>> {
-        if (this.pendingAsyncNext) {
-            const pending = this.pendingAsyncNext;
-            this.pendingAsyncNext = undefined;
-            return pending;
-        }
-        return this.asyncIterator?.next() ?? resolvedDoneResult<T>();
-    }
-
-    /** Returns the pending prefetched sync result or asks the sync iterator for the next item. */
-    private nextSyncResult(): IteratorResult<T> {
-        if (this.pendingSyncNext) {
-            const pending = this.pendingSyncNext;
-            this.pendingSyncNext = undefined;
-            return pending;
-        }
-        return this.syncIterator?.next() ?? doneResult<T>();
-    }
-
-    /** Prefetches one item to discover terminal completion without extra demand. */
-    private lookAheadForTermination(): void {
-        if (this.syncIterator) {
-            this.lookAheadForSyncTermination();
-            return;
-        }
-        if (!this.asyncIterator || this.pendingAsyncNext) {
-            return;
-        }
-        const pending = this.asyncIterator.next();
-        this.pendingAsyncNext = pending;
-        pending.then(
-            result => {
-                if (this.pendingAsyncNext !== pending || this.cancelled || this.terminated) {
-                    return;
-                }
-                if (result.done) {
-                    this.pendingAsyncNext = undefined;
-                    this.terminated = true;
-                    this.subscriber.onComplete();
-                }
-            },
-            error => {
-                if (this.pendingAsyncNext !== pending || this.cancelled || this.terminated) {
-                    return;
-                }
-                this.pendingAsyncNext = undefined;
-                this.terminated = true;
-                this.subscriber.onError(error);
+            if (this.subscriber) {
+                this.cancel();
+                subscriber.onError(error);
             }
-        );
+            return false;
+        }
+        return true;
     }
 
-    /** Prefetches one synchronous item to discover terminal completion without extra demand. */
-    private lookAheadForSyncTermination(): void {
-        if (!this.syncIterator || this.pendingSyncNext) {
-            return;
+    /** Delivers completion once, after detaching the completed iterator. */
+    private complete(): void {
+        const subscriber = this.subscriber;
+        this.release("complete");
+        subscriber?.onComplete();
+    }
+
+    /** Closes a failed source and delivers its error once. */
+    private fail(error: unknown): void {
+        const subscriber = this.subscriber;
+        if (subscriber) {
+            this.release("error");
+            subscriber.onError(error);
         }
+    }
+
+    /** Releases strong references even when callers keep their subscription handle. */
+    private release(reason: "complete" | "error" | "cancel"): void {
+        const controller = this.controller;
+        const asyncIterator = this.asyncIterator;
+        this.subscriber = undefined;
+        this.controller = undefined;
+        this.flux = undefined;
+        this.context = undefined;
+        this.pending = undefined;
+        this.startFailure = undefined;
+        this.asyncIterator = undefined;
+        if (reason === "cancel") {
+            controller?.abort();
+        }
+        if (reason === "complete") {
+            this.syncIterator = undefined;
+        } else if (asyncIterator) {
+            void closeAsyncIterator(asyncIterator);
+        } else if (!this.draining) {
+            this.closeSyncIterator();
+        }
+    }
+
+    /** Closes a synchronous iterator without masking failure or cancellation. */
+    private closeSyncIterator(): void {
+        const iterator = this.syncIterator;
+        this.syncIterator = undefined;
         try {
-            const result = this.syncIterator.next();
-            if (this.cancelled || this.terminated) {
-                return;
-            }
-            if (result.done) {
-                this.terminated = true;
-                this.subscriber.onComplete();
-            } else {
-                this.pendingSyncNext = result;
-            }
-        } catch (error) {
-            if (!this.cancelled && !this.terminated) {
-                this.terminated = true;
-                this.subscriber.onError(error);
-            }
-        }
-    }
-
-    /** Closes active iterators and ignores cleanup failures after cancellation. */
-    private closeIterators(): void {
-        try {
-            void this.asyncIterator?.return?.();
+            iterator?.return?.();
         } catch {
-            // cancellation best-effort cleanup
-        }
-        try {
-            this.syncIterator?.return?.();
-        } catch {
-            // cancellation best-effort cleanup
+            // Best-effort cleanup.
         }
     }
 }
